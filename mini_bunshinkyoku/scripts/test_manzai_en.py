@@ -202,21 +202,21 @@ class PersianSpoolTest(unittest.TestCase):
         row = self.last()
         self.assertEqual((row["text"].split("｜")[0], row["en"], row["fa"]), (pc, en, self.chat.return_value["text"]))
         self.assertEqual((s.lines[-1], s.en_lines[-1]), (("robo", pc), ("robo", en)))
-        self.assertIn("retort", self.chat.call_args.args[0])
-        self.assertEqual(self.chat.call_args.args[1], pc)
+        self.assertIn("شوخ", self.chat.call_args.args[0])
+        self.assertEqual(self.chat.call_args.args[1], f"متن ژاپنی برای ترجمه به فارسی: {pc}\nترجمهٔ فارسی:")
         s.ja_for = Mock(return_value=pc)
         s.speak_pc_code_note(en, "冷蔵庫")
         self.assertEqual((self.last()["role"], self.last()["fa"]), ("drawer", row["fa"]))
         self.assertEqual(self.chat.call_count, 1)
         with patch.dict(os.environ, {"NIGHT_SLEEP": "1"}):
-            self.chat.return_value = {"text": "كُجا مي‌روي؟"}
+            self.chat.return_value = {"text": "«كُجا مي‌روي؟»"}
             s.say_mc("どこへ行く！", kind="llm", en="Where are you going!")
         row = self.last()
         self.assertEqual(row["text"].split("｜")[0], "どこへ行く…")
         self.assertEqual(row["fa"], "کُجا می‌روی؟")
         self.assertEqual(row["emotion"], "sleepy")
-        self.assertIn("neutral reporter", self.chat.call_args.args[0])
-        self.assertEqual(self.chat.call_args.args[1], "どこへ行く…")
+        self.assertIn("بی‌طرف", self.chat.call_args.args[0])
+        self.assertIn("どこへ行く…", self.chat.call_args.args[1])
 
     def test_night_pc_uses_final_ja_translation_and_real_chat_parser(self):
         s = self.show
@@ -235,7 +235,7 @@ class PersianSpoolTest(unittest.TestCase):
         self.assertEqual((row["fa"], row["en"], row["emotion"]), (fa, "My shoes weigh different amounts...", "sleepy"))
         self.assertEqual(row["gap_ms"], 880)
         body = json.loads(request.call_args.args[0].data)
-        self.assertEqual(body["messages"][1]["content"], row["text"].split("｜")[0])
+        self.assertIn(row["text"].split("｜")[0], body["messages"][1]["content"])
         self.assertEqual(body["grammar"], L._FA_GRAMMAR)
         self.assertIn(L._FA_ALPHABET, body["grammar"])
         self.assertEqual(request.call_count, 1)
