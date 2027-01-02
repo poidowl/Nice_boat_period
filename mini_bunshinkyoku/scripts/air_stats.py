@@ -3,6 +3,7 @@
 'sil_*' is a compatibility name for completed nominal pop gaps, never PCM silence.
 Only the sender's ACK and air log can establish a start. An audit can supply duration.
 """
+from bisect import bisect_left, bisect_right
 import json
 import os
 import re
@@ -85,6 +86,28 @@ def coverage(work=W):
     return cov
 
 
+def _safety_switch(j):
+    # main.rs records a gate trip with the reason as subtitle and no speaker.
+    return j.get("state") == "NICE_BOAT" and j.get("speaker") == ""
+
+
+class Scenes(list):
+    """Speech starts only. Each cut ends a run, even if the last ACK extends past it."""
+    def __init__(self, rows, cuts):
+        starts = sorted(rows)
+        super().__init__()
+        for s in starts:
+            dur, seq = rows[s]
+            self.append((s / 1000, (s + dur) / 1000 if dur and dur > 0 else None, seq))
+        # Several drops can mark one break. If a pop ties a cut to the millisecond,
+        # keep that pop but do not assume continuity on either side of it.
+        self.breaks = {index(starts, t) for t in cuts for index in (bisect_left, bisect_right)}
+        self.last_cut = max(cuts) / 1000 if cuts else None
+
+    def current(self):
+        return self[max(self.breaks, default=0):]
+
+
 def scenes(d, until=float("inf")):
     """(pop_s, nominal_end_s or None, spool_seq or None), as known before until.
     Rust uses the same ts_ms for ACK and air_log. scene_seq is NOT the spool seq.
@@ -92,27 +115,37 @@ def scenes(d, until=float("inf")):
     """
     limit = until * 1000
     rows = {}
+    cuts = set()
     for j in d.get("ack", []):
         start = j.get("aired_ts_ms")
         if j.get("status") == "aired" and start and max(start, j.get("ts_ms") or 0) < limit:
             rows[start] = (j.get("dur_ms"), j.get("seq"))
+        # manzai.rs::ack_cleared_for_nice_boat survives rotation of the air log.
+        elif (j.get("status") == "dropped" and (j.get("reason") or "").startswith("nice_boat:")
+              and 0 < (j.get("ts_ms") or 0) < limit):
+            cuts.add(j["ts_ms"])
     durations = {j["scene_seq"]: j["dur_ms"] for j in d.get("mimi", [])
                  if j.get("scene_seq") is not None and j.get("dur_ms")
                  and 0 < (j.get("audited_ts_ms") or 0) < limit}
     for j in d.get("air", []):
         start = j.get("ts_ms")
         if start and start < limit:
+            if _safety_switch(j):
+                cuts.add(start)
+                continue
             dur, seq = rows.get(start, (None, None))
             rows[start] = (dur or j.get("dur_ms") or durations.get(j.get("scene_seq")), seq)
-    return [(s / 1000, (s + dur) / 1000 if dur and dur > 0 else None, seq)
-            for s, (dur, seq) in sorted(rows.items())]
+    return Scenes(rows, cuts)
 
 
 def gaps(sc, t0, t1):
     """Count only completed gaps. A running interval is never counted in successive windows."""
     out = []
     end = None
-    for s, e, seq in sc:
+    breaks = getattr(sc, "breaks", ())
+    for i, (s, e, seq) in enumerate(sc):
+        if i in breaks:
+            end = None
         if s >= t1:
             break
         if end is not None and s >= t0 and s > end:
@@ -174,14 +207,15 @@ def window(d, t0, t1, cov=None):
     if cov is None or (cov.get("air") is not None and cov["air"] <= t0):
         fact = {}
         for j in d.get("air", []):
-            if lo <= (j.get("ts_ms") or 0) < hi:
+            if lo <= (j.get("ts_ms") or 0) < hi and not _safety_switch(j):
                 k = j.get("fact_status") or "none"
                 fact[k] = fact.get(k, 0) + 1
     return {
         "from_s": t0, "to_s": t1, "min": round((t1 - t0) / 60.0, 1),
         "lines": len(aired), "lat_n": len(lat),
         "evidence": ("unavailable" if not aired else
-                     "partial" if any(e is None for _, e, _ in aired) else "observed"),
+                     "partial" if any(e is None for _, e, _ in aired) else
+                     "unavailable" if len(sc) in sc.breaks else "observed"),
         "sil_ge5": sum(1 for x in g if x[0] >= 5), "sil_ge8": sum(1 for x in g if x[0] >= 8),
         "max_sil_s": round(max([x[0] for x in g] or [0.0]), 3),
         "air_lost": al, "restart_lost": rl,
