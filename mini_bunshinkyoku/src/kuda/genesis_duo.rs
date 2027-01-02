@@ -842,6 +842,50 @@ fn format_target_clock_json(total_frames: usize, moras: &[[usize; 4]]) -> String
     s
 }
 
+// Both languages receive the same 48 kHz FS01 packet and use the same
+// anti-alias filter, level and peak ceiling. Only the score marks differ.
+pub(super) fn score_response(req: &str) -> Option<(usize, Vec<[u32; 3]>, Vec<i16>)> {
+    let body = call_worker(req)?;
+    if body.len() < 9 || body[0] != 1 {
+        return None;
+    }
+    let mora_count = u32::from_le_bytes(body[1..5].try_into().ok()?) as usize;
+    let total_frames = u32::from_le_bytes(body[5..9].try_into().ok()?) as usize;
+    if !(1..=400).contains(&mora_count) || !(1..=3000).contains(&total_frames) {
+        return None;
+    }
+    let pcm_off = 9 + mora_count * 12;
+    let expected_pcm_bytes = total_frames * 480 * 4;
+    if body.len() != pcm_off + expected_pcm_bytes {
+        return None;
+    }
+
+    let marks = body[9..pcm_off].chunks_exact(12).map(|b| {
+        let word = |off| u32::from_le_bytes(b[off..off+4].try_into().unwrap());
+        [word(0), word(4), word(8)]
+    }).collect();
+    let wide: Vec<f32> = body[pcm_off..]
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    if wide.len() != total_frames * 480 || !wide.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let y = super::summit::fusion::decimate(&wide, total_frames * 240);
+    let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
+    if peak < 1e-6 || !y.iter().all(|z| z.is_finite()) {
+        return None;
+    }
+    let live = y.chunks(240).filter(|c| super::level(c) > -46.0).count().max(1);
+    let target = -19.0 + 10.0 * (live as f64).log10();
+    let scale = 10f32
+        .powf(((target - super::level(&y)) / 20.0) as f32)
+        .min(0.87 / peak);
+    let pcm: Vec<i16> = y.iter().map(|s| (s * scale * 32767.0).round() as i16).collect();
+
+    Some((total_frames, marks, pcm))
+}
+
 pub(super) fn render(
     seat_is_pc: bool,
     text: &str,
@@ -904,30 +948,15 @@ pub(super) fn render(
         }
     }
 
-    let body = call_worker(&req)?;
-    if body.len() < 9 || body[0] != 1 {
-        return None;
-    }
-    let mora_count = u32::from_le_bytes(body[1..5].try_into().ok()?) as usize;
-    let total_frames = u32::from_le_bytes(body[5..9].try_into().ok()?) as usize;
-    if mora_count != base_events.len() || !(1..=3000).contains(&total_frames) {
-        return None;
-    }
-    let pcm_off = 9 + mora_count * 12;
-    let expected_pcm_bytes = total_frames * 480 * 4;
-    if body.len() != pcm_off + expected_pcm_bytes {
-        return None;
-    }
-
+    let (total_frames, marks, pcm) = score_response(&req)?;
+    if marks.len() != base_events.len() { return None; }
+    let mora_count = marks.len();
     let mut events = base_events.to_vec();
     let mut mora_starts_ms = Vec::with_capacity(mora_count);
     let mut prev_end = 0usize;
     let mut prev_start: Option<usize> = None;
-    for (i, ev) in events.iter_mut().enumerate() {
-        let off = 9 + i * 12;
-        let s = u32::from_le_bytes(body[off..off + 4].try_into().ok()?) as usize;
-        let c = u32::from_le_bytes(body[off + 4..off + 8].try_into().ok()?) as usize;
-        let e = u32::from_le_bytes(body[off + 8..off + 12].try_into().ok()?) as usize;
+    for (ev, mark) in events.iter_mut().zip(marks) {
+        let [s, c, e] = mark.map(|n| n as usize);
         if s < prev_end || c < s || c >= e || e > total_frames || prev_start.is_some_and(|ps| s <= ps)
         {
             return None;
@@ -946,25 +975,6 @@ pub(super) fn render(
         let refs: Vec<&MoraEvent> = events.iter().collect();
         mask_ranges(&refs, targets).ok()?
     };
-
-    let wide: Vec<f32> = body[pcm_off..]
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
-    if wide.len() != total_frames * 480 || !wide.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let y = super::summit::fusion::decimate(&wide, total_frames * 240);
-    let peak = y.iter().map(|z| z.abs()).fold(0f32, f32::max);
-    if peak < 1e-6 || !y.iter().all(|z| z.is_finite()) {
-        return None;
-    }
-    let live = y.chunks(240).filter(|c| super::level(c) > -46.0).count().max(1);
-    let target = -19.0 + 10.0 * (live as f64).log10();
-    let scale = 10f32
-        .powf(((target - super::level(&y)) / 20.0) as f32)
-        .min(0.87 / peak);
-    let pcm: Vec<i16> = y.iter().map(|s| (s * scale * 32767.0).round() as i16).collect();
 
     let out = TimedUtterance {
         sr: 24000,

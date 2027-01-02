@@ -88,6 +88,7 @@ fn station_fixture() {
         1,
         None,
         None,
+        None,
     );
     // This Result is the enqueue/dropped boundary, not just an inner codec check.
     if mode.starts_with("kokoro_") {

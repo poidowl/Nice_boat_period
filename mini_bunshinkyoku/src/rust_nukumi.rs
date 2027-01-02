@@ -3510,9 +3510,12 @@ impl RustNukumi {
     /// Match the active set without overriding an ongoing calendar costume.
     pub(crate) fn set_reporter_look(&mut self, enabled: bool) {
         let Some(cur) = self.outfit.as_mut() else { return };
-        if self.calendar_look.is_none() && cur.set_reporter(enabled) {
-            if let Some(a) = load_look(&cur.paths.assets_dir, cur.key()) {
+        if self.calendar_look.is_some() { return; }
+        let mut next = cur.clone();
+        if next.set_reporter(enabled) {
+            if let Some(a) = load_look(&next.paths.assets_dir, next.key()) {
                 self.assets = a;
+                *cur = next;
             }
         }
     }
@@ -3523,11 +3526,14 @@ impl RustNukumi {
         let Some(cur) = self.outfit.as_mut() else {
             return;
         };
-        if self.calendar_look.is_none() && cur.note_script(script_id) {
-            if let Some(a) = load_look(&cur.paths.assets_dir, cur.key()) {
-                self.assets = a;
-            }
+        if self.calendar_look.is_some() || script_id.is_empty() || cur.last_script() == script_id { return; }
+        let mut next = cur.clone();
+        if next.select_script(script_id) {
+            let Some(a) = load_look(&next.paths.assets_dir, next.key()) else { return };
+            self.assets = a;
         }
+        next.save();
+        *cur = next;
     }
 
     fn rand(&mut self) -> f32 {

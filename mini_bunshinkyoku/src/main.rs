@@ -393,6 +393,9 @@ struct UtteranceMeta {
     english: String,
     /// English flash subtitle for the top centre (manzai lines; written by the orchestrator's translation call).
     manzai_en: String,
+    manzai_fa: String,
+    spoke_fa: bool,
+    requeued: bool,
     /// Mapped English word(s) for a Japanese beep word (`en_beep` from the spool). Empty = no mapping.
     manzai_en_beep: String,
     /// Identity of the on-air 台本 this line belongs to (see nukumi_outfit::script_id_for).
@@ -437,6 +440,9 @@ impl UtteranceMeta {
             measured_ts: 0,
             english: String::new(),
             manzai_en: String::new(),
+            manzai_fa: String::new(),
+            spoke_fa: false,
+            requeued: false,
             manzai_en_beep: String::new(),
             script_id: String::new(),
             manzai_seq: 0,
@@ -472,6 +478,7 @@ struct LastAiredScene {
 }
 
 struct InFlightLog {
+    original: Option<(String, String, InputSource)>,
     ears: Option<Arc<mini_bunshinkyoku::ear_board::Board>>,
     src_tag: &'static str,
     state: AirState,
@@ -494,7 +501,7 @@ fn sheep_log(stock: &mini_bunshinkyoku::sheep_cover::Stock, id: u64) -> Option<I
     meta.manzai_brain = SPEAKER.into();
     meta.cover_ms = Some(c.pcm.len() as u64 * 1000 / mini_bunshinkyoku::audio::SAMPLE_RATE as u64);
     Some(InFlightLog {
-        ears: None, src_tag: "sheep_cover", state: AirState::Live, speaker: SPEAKER.into(),
+        original: None, ears: None, src_tag: "sheep_cover", state: AirState::Live, speaker: SPEAKER.into(),
         subtitle: c.text.clone(), spoken_kana: c.kana.clone(), samples: c.pcm.clone(),
         meta, beep_labels: vec![], cue: SceneCue::default(),
     })
@@ -577,6 +584,7 @@ fn append_air_log(
         motion_pct,
         meta.cover_ms.map(|ms| format!(",\"dur_ms\":{ms}"))
             .or_else(|| meta.myna.map(|v| v.air_fields())).unwrap_or_default()
+            + if meta.spoke_fa { ",\"speech_lang\":\"fa\",\"voice\":\"Genesis / FS01\"" } else { "" }
     );
     if let Some(v) = meta.myna {
         eprintln!("[myna] aired {} {}", scene_id, if v.hit() { "hit" } else { "miss" });
@@ -2310,6 +2318,7 @@ fn synth_utterance(
     manzai_seq: u64,
     pre_rendered_wav: Option<mini_bunshinkyoku::kuda::TimedUtterance>,
     myna: Option<mini_bunshinkyoku::myna_reaction::Verdict>,
+    fa: Option<&str>,
 ) -> Result<Utterance, String> {
     let is_manzai = manzai_seq > 0;
     let started = Instant::now();
@@ -2348,7 +2357,10 @@ fn synth_utterance(
     } else {
         english.trim()
     };
-    let night_en_timed = if night_english
+    if fa.is_some() && (state != AirState::Live || masked || is_band || pre_rendered_wav.is_some()) {
+        return Err("fa_ineligible".into());
+    }
+    let night_en_timed = if fa.is_none() && night_english
         && !is_band
         && state == AirState::Live
         && beep_readings.is_empty()
@@ -2358,10 +2370,11 @@ fn synth_utterance(
     } else {
         None
     };
-    let spoke_night_english = night_en_timed.is_some();
+    let foreign = night_en_timed.is_some() || fa.is_some();
+    let foreign_night = foreign && night_english;
     let used_pre_rendered_wav = pre_rendered_wav.is_some();
     if !used_pre_rendered_wav
-        && !spoke_night_english
+        && !foreign
         && is_manzai
         && !opts.talk_mc
         && matches!(
@@ -2384,6 +2397,8 @@ fn synth_utterance(
     let _ = mini_bunshinkyoku::kuda::take_join_loss();
     let mut timed = if let Some(wav_ut) = pre_rendered_wav {
         wav_ut
+    } else if let Some(text) = fa {
+        solo::persian(speaker, text, voice_override)?
     } else if let Some(en_ut) = night_en_timed {
         en_ut
     } else if live_mc {
@@ -2425,7 +2440,7 @@ fn synth_utterance(
     }
     let sr = timed.sr;
     let total_ms = (timed.pcm.len() as u64 * 1000 / sr.max(1) as u64) as u32;
-    if !spoke_night_english {
+    if !foreign {
         voice_track.beats = Arc::new(mini_bunshinkyoku::rust_nukumi::plan_line_beats(
             spoken_kana, &timed.mora_starts_ms, &timed.mouth, total_ms));
     }
@@ -2448,15 +2463,14 @@ fn synth_utterance(
     } else {
         ""
     };
-    // In 22:00-06:00 JST Night English Broadcast (`ぬるいSLOP` mode), audio is 100% English
-    // while the lower-third flashes full-size Japanese subtitle phrases timed to the English speech.
+    // Japanese captions follow the actual foreign syllable clock, including at night.
     let chunks = flash::plan_flash(
         display,
-        if spoke_night_english { display } else { spoken_kana },
+        if foreign { display } else { spoken_kana },
         &timed.mora_starts_ms,
         total_ms,
     );
-    let english_line = if spoke_night_english {
+    let english_line = if foreign_night {
         String::new()
     } else {
         flash::english_line(english).unwrap_or_default()
@@ -2517,7 +2531,7 @@ fn synth_utterance(
     phase("jp_subtitle_ready");
     // English flash at the top centre. Live uses the original English (mild-masked in the renderer).
     // Beep uses the already B+E…+P-covered text (empty when the mapping missed → no flash).
-    let en_flash = if matches!(state, AirState::Live | AirState::Beep) && !spoke_night_english {
+    let en_flash = if matches!(state, AirState::Live | AirState::Beep) && !foreign_night {
         render_en_flash_frames(scripts_dir, work_dir, en_flash_text, total_ms, sr, subtitle_deadline)
     } else {
         Vec::new()
@@ -2525,7 +2539,7 @@ fn synth_utterance(
 
     phase("en_subtitle_ready");
     if state == AirState::Live && mini_bunshinkyoku::roles::role_of(speaker) == Role::Mc
-        && !spoke_night_english && !used_pre_rendered_wav && timed.beep_ranges.is_empty()
+        && !foreign && !used_pre_rendered_wav && timed.beep_ranges.is_empty()
         && myna.is_none() && !work_dir.join("mc_ears.off").exists()
     {
         voice_track.ears = mini_bunshinkyoku::ear_board::prepare(
@@ -3524,6 +3538,16 @@ pub(crate) fn main() {
                 && (!allow_myna_mc(&cfg.work_dir) || !manzai_gate.mc_enabled(Instant::now())) {
                 engine.cancel_myna();
             }
+            // A prepared language went stale at a costume change. Re-run the original
+            // lines through the same fuse and renderer in FIFO order, never double-ACK.
+            for id in engine.take_revoice().into_iter().rev() {
+                if let Some(mut item) = in_flight_logs.remove(&id) {
+                    if let Some((who, raw, source)) = item.original {
+                        item.meta.requeued = true;
+                        pending.push_front((who, raw, source, item.src_tag, item.meta));
+                    }
+                }
+            }
             let queued = engine.queued_len();
             // Service a visible result even when two ordinary lines have been
             // prepared ahead. Never remove an actor's line or cut into speech.
@@ -3537,6 +3561,9 @@ pub(crate) fn main() {
                 meta.myna = Some(v);
                 meta.line_no = 1;
                 meta.manzai_en = en.into();
+                if mini_bunshinkyoku::kuda::synth::solo::persian_installed() {
+                    meta.manzai_fa = if v.hit() { "درست حدس زدم!" } else { "اوه، اشتباه کردم." }.into();
+                }
                 pending.push_back((mini_bunshinkyoku::roles::MC_NAME.into(),
                     line.into(), InputSource::Skit, "myna", meta));
             }
@@ -3601,6 +3628,7 @@ pub(crate) fn main() {
                         meta.manzai_zh_start = ml.zh_start;
                         meta.manzai_leak_lang = ml.leak_lang.clone();
                         meta.manzai_en = ml.en.clone();
+                        meta.manzai_fa = ml.fa.clone();
                         meta.manzai_model = ml.model.clone();
                         meta.manzai_en_beep = ml.en_beep.clone();
                         meta.manzai_facts = ml.facts.clone();
@@ -3887,6 +3915,11 @@ pub(crate) fn main() {
                             } else {
                                 None
                             };
+                            let bound = (!meta.manzai_fa.is_empty() && state == AirState::Live
+                                && mini_bunshinkyoku::kuda::synth::solo::persian_installed()
+                                && beep_readings.is_empty() && pre_rendered_wav.is_none())
+                                .then(|| engine.persian_for(&speaker));
+                            meta.spoke_fa = bound == Some(true);
                             let synth_result = engine.with_mc_headroom(mini_bunshinkyoku::roles::role_of(&speaker) == mini_bunshinkyoku::roles::Role::Mc, || synth_utterance(
                                 air_id,
                                 &cfg.scripts_dir,
@@ -3919,6 +3952,7 @@ pub(crate) fn main() {
                                 meta.manzai_seq,
                                 pre_rendered_wav,
                                 meta.myna,
+                                meta.spoke_fa.then_some(meta.manzai_fa.as_str()),
                             ));
                             if meta.manzai_seq > 0 {
                                 manzai_gate.timing(meta.manzai_seq, "synth_end");
@@ -3942,14 +3976,13 @@ pub(crate) fn main() {
                                         board.listen(&utt.samples);
                                     }
                                     utt.script_id = meta.script_id.clone();
-                                    if meta.manzai_seq > 0 {
+                                    utt.voice_track.persian = bound;
+                                    if meta.manzai_seq > 0 && !meta.requeued {
                                         let ack_reason = wav_fallback_reason.as_deref().unwrap_or("");
                                         manzai_gate.ack(meta.manzai_seq, "queued", ack_reason, 0, 0);
-                                    }
-                                    if meta.manzai_seq > 0 {
                                         manzai_gate.timing(meta.manzai_seq, "queued");
                                     }
-                                    {
+                                    if !meta.requeued {
                                         let mut fb = feedback.lock().unwrap();
                                         fb.last_speaker = speaker.clone();
                                         if state == AirState::Beep {
@@ -3968,6 +4001,7 @@ pub(crate) fn main() {
                                     in_flight_logs.insert(
                                         air_id,
                                         InFlightLog {
+                                            original: Some((spk.clone(), raw_line.clone(), src)),
                                             src_tag,
                                             state,
                                             speaker,
@@ -4021,22 +4055,19 @@ pub(crate) fn main() {
                                             explicit_aizuchi.as_deref(),
                                         );
                                         let p_opts = voices.options_for(partner);
-                                        if let Some(bc_a) = mini_bunshinkyoku::kuda::synth::solo::duo(
-                                            partner,
-                                            cue_a,
-                                            None,
-                                            &cfg.work_dir,
-                                            &p_opts,
-                                        ) {
-                                            let bc_b_pcm = mini_bunshinkyoku::kuda::synth::solo::duo(
-                                                partner,
-                                                cue_b,
-                                                None,
-                                                &cfg.work_dir,
-                                                &p_opts,
-                                            )
-                                            .map(|t| t.pcm)
-                                            .unwrap_or_default();
+                                        use mini_bunshinkyoku::kuda::synth::solo;
+                                        utt.voice_track.pc_reply_fa = (partner == "PC" && solo::persian_installed())
+                                            .then(|| engine.persian_for(partner));
+                                        let fa_partner = utt.voice_track.pc_reply_fa == Some(true);
+                                        let reply = |kana: &str, fa: &str| {
+                                            if fa_partner {
+                                                solo::persian(partner, fa, None).ok()
+                                            } else {
+                                                solo::duo(partner, kana, None, &cfg.work_dir, &p_opts)
+                                            }
+                                        };
+                                        if let Some(bc_a) = reply(cue_a, "آره.") {
+                                            let bc_b_pcm = reply(cue_b, "خب.").map(|t| t.pcm).unwrap_or_default();
                                             let _ = mini_bunshinkyoku::air::inject_partner_aizuchi_pair(
                                                 &mut utt.samples,
                                                 &bc_a.pcm,
@@ -5033,7 +5064,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
             "",
             false,
             u64::from(spool),
-            None, None,
+            None, None, None,
         )
         .unwrap()
     };
@@ -5056,7 +5087,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         "",
         false,
         1,
-        None, None,
+        None, None, None,
     );
     assert!(
         matches!(rejected, Err(ref message) if message.starts_with("summit_mc_rejected: unsupported")),
@@ -5070,7 +5101,7 @@ fn manzai_solo_preserves_masks_and_other_speakers() {
         let result = synth_utterance(
             9, Path::new("scripts"), work, &bank, AirState::Live,
             speaker, &long, &long, &[], "", SceneCue::default(), "",
-            None, None, "", "", false, 1, None, None,
+            None, None, "", "", false, 1, None, None, None,
         );
         assert_eq!(result.err().as_deref(), Some("duo_render_rejected"));
     }
@@ -5470,7 +5501,7 @@ fn summit_mc_caller_accepts_loanwords_and_extended_holds() {
             9, Path::new("scripts"), &work, &bank, AirState::Live, "司会",
             &display, &reading, &[], "", SceneCue::default(), "", None, None, "",
             "", false, 1,
-            None, None,
+            None, None, None,
         ).unwrap_or_else(|err| panic!("MC line {raw:?}: {err}"))
     };
     for raw in ["ウォーター", "うぉーたー", "ウェブ", "うぇぶ", "ウィンドウズ", "ねぇぇ", "ティ", "シェ"] {
@@ -5534,7 +5565,7 @@ fn duo_mixed_small_vowel_keeps_mask_clock() {
         let go = |state, targets: &[&'static str]| synth_utterance(
             9, Path::new("scripts"), &work, &bank, state, seat, text, &kana,
             targets, "", SceneCue::default(), "", None, None, "", "", false, 1,
-            None, None,
+            None, None, None,
         ).unwrap();
         let live = go(AirState::Live, &[]);
         let masked = go(AirState::Beep, &["とぃとぃ"]);
@@ -5550,4 +5581,42 @@ fn duo_mixed_small_vowel_keeps_mask_clock() {
         assert_eq!(&live.samples[live.samples.len()-tail..], &masked.samples[b+144..]);
     }
     std::fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
+fn persian_station_entry_keeps_japanese_flash_and_mouth_day_and_night() {
+    use mini_bunshinkyoku::kuda::synth::solo;
+    if !solo::persian_installed() { return; }
+    let work = std::env::temp_dir().join(format!("fa-air-{}", std::process::id()));
+    let bank = VoiceBank::load_optional(Path::new("work/voices.json.example"));
+    let text = "こんにちは、お元気ですか。ありがとう、元気です。";
+    let fa = "سلام، حال شما چطور است؟ ممنون، خوبم.";
+    for night in [false, true] {
+        let work = work.join(if night { "night" } else { "day" });
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join(if night { "night_english.on" } else { "night_english.off" }), "").unwrap();
+        for who in ["司会", "PC"] {
+            let role = if who == "PC" { "robo" } else { "mc" };
+            let line = mini_bunshinkyoku::manzai::parse_line(&format!(
+                r#"{{"seq":8,"speaker":"{who}","text":"{text}","kind":"llm","role":"{role}","fa":"{fa}"}}"#)).unwrap();
+            assert_eq!(line.fa, fa);
+            let voice = night.then_some(mini_bunshinkyoku::manzai::VoiceOverride {
+                rate: 0.80, hz_scale: 0.955, breath_scale: 1.25,
+            });
+            let go = |state, targets: &[&'static str]| synth_utterance(
+                8, Path::new("scripts"), &work, &bank, state, who, text, "こんにちは",
+                targets, "How are you?", SceneCue::default(), "", voice, None, "", "", false, 1,
+                None, None, Some(&line.fa),
+            );
+            assert!(go(AirState::Beep, &["こんにちは"]).is_err());
+            let line = go(AirState::Live, &[]).unwrap();
+            let expected = solo::persian(who, fa, voice).unwrap();
+            assert_eq!(line.voice_track.body, expected.voice_route);
+            assert_eq!(line.samples, expected.pcm);
+            assert_eq!(*line.mouth, expected.mouth);
+            assert!(line.overlay.is_some() || !line.flash.is_empty());
+            assert!(line.voice_track.ears.is_none());
+        }
+    }
+    let _ = std::fs::remove_dir_all(work);
 }
