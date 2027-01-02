@@ -2171,6 +2171,82 @@ fn inflect(
     Some(())
 }
 
+pub fn persian_installed() -> bool {
+    std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default()
+        .join(".local/share/nukumi-genesis/persian/4ef06d9/SHA256SUMS").is_file()
+}
+
+/// Persian speech from the local Genesis fa-IR score. No fallback to another voice.
+pub fn persian(speaker: &str, text: &str, voice: Option<VoiceOverride>) -> Result<TimedUtterance, String> {
+    let (seat, voice_route) = match crate::roles::role_of(speaker) {
+        Role::Mc => ("MC", "Genesis / MC / FS01 / FA"),
+        Role::Robo if cast_role(speaker) == Some(Role::Robo) => ("PC", "Genesis / PC / FS01 / FA"),
+        _ => return Err("fa_role".into()),
+    };
+    let v = voice.unwrap_or(VoiceOverride { rate: 1., hz_scale: 1., breath_scale: 1. });
+    if text.trim().is_empty() || text.chars().count() > 1600
+        || ![v.rate, v.hz_scale, v.breath_scale].iter().all(|x| x.is_finite() && *x > 0.)
+    {
+        return Err("fa_input".into());
+    }
+    let req = format!(
+        "{{\"lang\":\"fa\",\"seat\":\"{seat}\",\"text\":\"{}\",\"rate\":{:.4},\"hzScale\":{:.4},\"breathScale\":{:.4}}}",
+        crate::manzai::json_escape(text), v.rate.clamp(0.72, 1.65),
+        v.hz_scale.clamp(0.85, 1.2), v.breath_scale.clamp(0.8, 1.3),
+    );
+    let (frames, marks, pcm) = genesis_duo::score_response(&req).ok_or("fa_render")?;
+    let mut mouth = Vec::with_capacity(marks.len());
+    let mut mora_starts_ms = Vec::new();
+    let mut cursor = 0;
+    for [lo, tag, hi] in marks {
+        // One tuple per phone. Bit 8 marks the first phone of each syllable.
+        if lo != cursor || lo >= hi || hi as usize > frames || tag > 511 {
+            return Err("fa_clock".into());
+        }
+        cursor = hi;
+        let shape = match tag as u8 {
+            b'-' => "-", b'a' | b'A' => "a", b'i' | b'I' => "i", b'u' => "u",
+            b'e' => "e", b'o' => "o", b'n' => "n", b't' => "t", b'r' => "r",
+            b'f' => "f", b'w' => "w", b's' => "s", b'S' => "sh",
+            _ => return Err("fa_mouth".into()),
+        };
+        if tag & 256 != 0 { mora_starts_ms.push(lo * 10); }
+        mouth.push(crate::kuda::MouthSpan {
+            start_ms: lo * 10, end_ms: hi * 10, shape,
+            depth: if matches!(tag as u8, b'A' | b'I') { 0.55 } else { 1.0 },
+        });
+    }
+    if cursor as usize != frames || mora_starts_ms.first() != Some(&0) {
+        return Err("fa_clock".into());
+    }
+    Ok(TimedUtterance { voice_route, sr: 24_000, pcm, beep_ranges: Vec::new(), mora_starts_ms, mouth })
+}
+
+#[test]
+fn persian_station_clock() {
+    let text = "سلام، حال شما چطور است؟ ممنون، خوبم.";
+    assert!(persian("Mac", text, None).is_err());
+    if !persian_installed() {
+        assert!(persian("PC", text, None).is_err());
+        return;
+    }
+    let mc = persian("司会", text, None).unwrap();
+    let pc = persian("PC", text, None).unwrap();
+    assert_eq!(mc.sr, 24000);
+    assert_eq!(mc.pcm.len(), 359 * 240);
+    assert_eq!(mc.mouth, pc.mouth);
+    assert_eq!(mc.mouth.len(), 36);
+    assert_eq!(mc.mouth.last().unwrap().end_ms, 3590);
+    assert_eq!(mc.mora_starts_ms, pc.mora_starts_ms);
+    assert_ne!(mc.pcm, pc.pcm);
+    let night = persian("PC", text, Some(VoiceOverride {
+        rate: 0.8, hz_scale: 0.955, breath_scale: 1.25,
+    })).unwrap();
+    assert_eq!(night.pcm.len(), 449 * 240);
+    assert_eq!(night.mouth.last().unwrap().end_ms, 4490);
+    assert!(persian("司会", "English", None).is_err());
+}
+
 pub fn duo_enabled(work: &Path) -> bool {
     !work.join("astra_duo.off").exists() && std::env::var("ASTRA_DUO").as_deref() != Ok("0")
 }

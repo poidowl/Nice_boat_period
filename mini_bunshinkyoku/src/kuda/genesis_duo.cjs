@@ -4403,10 +4403,62 @@ function writeOk(res) {
   process.stdout.write(buf);
 }
 
+// Keep the fa-IR score and its measured rules outside the station repository.
+// Recheck the pinned files on every call, including warm calls; audio is never read.
+async function persianScore({seat, text, rate, hzScale, breathScale}) {
+  const fs = require("node:fs"), path = require("node:path");
+  const dir = path.join(process.env.HOME, ".local/share/nukumi-genesis/persian/4ef06d9");
+  const read = (name, digest) => {
+    const file = path.join(dir, name);
+    if (fs.realpathSync(file) !== file || !fs.statSync(file).isFile()) throw Error("fa file");
+    const bytes = fs.readFileSync(file);
+    if (require("node:crypto").createHash("sha256").update(bytes).digest("hex") !== digest)
+      throw Error("fa digest");
+    return bytes;
+  };
+  const manifest = read("SHA256SUMS", "3946278c17f62050202f1ae90782c9e0adf391ae4974d867ef2bdd1c97c2cc15");
+  const rules = {};
+  for (const row of manifest.toString("utf8").trimEnd().split("\n")) {
+    const [digest, name] = row.split("  ");
+    if (/^(concepts|src)\//.test(name)) read(name, digest);
+    if (name === "result/fa.laws.json" || name === "result/voice.json")
+      rules[name] = JSON.parse(read(name, digest));
+  }
+  const load = name => import(require("node:url").pathToFileURL(path.join(dir, "concepts/genesis", name + ".mjs")).href);
+  const [{planPersian}, {adaptPlan, applyMeasured}, {articulate}, {project}, {encode132}] =
+    await Promise.all(["persian/plan", "persian/measured", "persian/synth", "shared/profile", "algebra/desk-engine"].map(load));
+  const laws = rules["result/fa.laws.json"], voice = rules["result/voice.json"];
+  const plan = adaptPlan(planPersian(text, {vowelVotes: laws.vowelVotes}), laws);
+  // Scale the cumulative 10 ms clock once, before articulation and F0 interpolation.
+  const tick = n => Math.round(n / rate);
+  plan.frames = tick(plan.frames);
+  if (!(plan.frames > 0 && plan.frames <= 3000) || plan.events.length > 400) return null;
+  for (const p of plan.phrases) { p.start = tick(p.start); p.end = tick(p.end); }
+  const tuples = plan.events.map((e, i) => {
+    e.lo = tick(e.lo); e.hi = tick(e.hi);
+    const prev = plan.events[i-1];
+    const start = e.phone !== "SIL" && (e.word !== prev?.word || e.syllable !== prev?.syllable);
+    // Only the lip target uses a Canvas key. The score keeps the original Persian phones.
+    const shape = {SIL:"-", a:"a", aa:"a", i:"i", u:"u", e:"e", o:"o",
+      p:"n", b:"n", m:"n", t:"t", d:"t", n:"t", l:"t", r:"r", f:"f", v:e.glide?"w":"f",
+      sh:"S", zh:"S", ch:"S", j:"S", s:"s", z:"s", y:"I", k:"A", g:"A", q:"A", x:"A", h:"A", "'":"A"}[e.phone];
+    return [e.lo, shape.charCodeAt(0) | (start ? 256 : 0), e.hi];
+  });
+  const baseHz = seat === "PC" ? 220 * 2 ** (PC_VESSEL.pitchMeanSt / 12) : voice.baseHz;
+  const frames = project(applyMeasured(plan, articulate(plan), laws), {...voice, baseHz:baseHz*hzScale});
+  if (breathScale !== 1) for (const f of frames) {
+    if (f && f.row[129] < 1)
+      for (let k = 129; k < 134; k++) f.row[k] = Math.min(1, f.row[k] * breathScale);
+  }
+  const pcm = module.exports()(Buffer.from(encode132(frames)), {restartAfterRest:true, connectHarmonics:true});
+  if (pcm.length !== plan.frames * 480 || !pcm.every(x => Math.abs(x) < 1)) return null;
+  return {pcm, tuples, totalFrames:plan.frames};
+}
+
 // Warm newline-JSON stdin -> length-prefixed binary stdout server loop
 let pending = "";
 process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
+process.stdin.on("data", async (chunk) => {
   pending += chunk;
   let nl;
   while ((nl = pending.indexOf("\n")) >= 0) {
@@ -4422,7 +4474,7 @@ process.stdin.on("data", (chunk) => {
         continue;
       }
       const req = JSON.parse(line);
-      const res = synthesize(req);
+      const res = req.lang === "fa" ? await persianScore(req) : synthesize(req);
       if (res) writeOk(res);
       else writeFail();
     } catch (_) {

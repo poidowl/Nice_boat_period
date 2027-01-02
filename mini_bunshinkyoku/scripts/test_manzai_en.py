@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import io
+import itertools
 import json
 import os
 import shutil
@@ -14,6 +16,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -159,6 +162,121 @@ class ShowTest(unittest.TestCase):
 
     def test_no_en_still_allows_translation_but_hides_the_flash(self):
         self.assertFalse(self._show(tempfile.mkdtemp(), "http://127.0.0.1:9/v1", "--no-en").en_on())
+
+
+class PersianSpoolTest(unittest.TestCase):
+    """A local model stub and the real Show → JSON path, without a renderer or station."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        env = patch.dict(os.environ, {"HOME": tmp.name, "MC_POPUP": "1", "FLEET_DECOR": "0",
+                                      "NIGHT_SLEEP": "0", "MANZAI_EN": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.marker = self.work / ".local/share/nukumi-genesis/persian/4ef06d9/SHA256SUMS"
+        self.marker.parent.mkdir(parents=True)
+        self.marker.touch()
+        (self.work / "fleet_decor.on").touch()
+        with (self.work / "fleet_stage.rgb24").open("wb") as plane:
+            plane.truncate(1344 * 756 * 3)
+        args = L.build_args(["--work", tmp.name, "--talk-mode", "topic", "--no-mc-llm",
+                             "--autonomy-url", "", "--ja-url", "http://127.0.0.1:9/v1"])
+        L.apply_cast(args)
+        self.show = L.Show(args)
+        self.show.log = Mock()
+        self.chat = self.show.ja_brain.chat = Mock(return_value={"text": "کُجا می‌روی؟"})
+        self.show._pace = Mock(return_value=False)
+
+    def last(self):
+        return json.loads(sorted(self.show.spool.dir.glob("*.json"))[-1].read_text(encoding="utf-8"))
+
+    def test_day_pc_drawer_and_night_mc_preserve_dialogue(self):
+        s = self.show
+        pc = "ボクは冷蔵庫の温度を毎朝見ています"
+        en = "I check the fridge temperature every morning."
+        s.gen_with_filler = Mock(return_value=dict(brain=s.brains["robo"], standin=False, direct_ja=pc,
+                                                  en=en, ttft_ms=1, tok_s=1, gen_ms=1))
+        self.chat.return_value = {"text": "هر صبح دمای یخچال را می‌گیرم."}
+        self.assertTrue(s.air_llm("robo", "tsukkomi", "冷蔵庫"))
+        row = self.last()
+        self.assertEqual((row["text"].split("｜")[0], row["en"], row["fa"]), (pc, en, self.chat.return_value["text"]))
+        self.assertEqual((s.lines[-1], s.en_lines[-1]), (("robo", pc), ("robo", en)))
+        self.assertIn("retort", self.chat.call_args.args[0])
+        self.assertEqual(self.chat.call_args.args[1], pc)
+        s.ja_for = Mock(return_value=pc)
+        s.speak_pc_code_note(en, "冷蔵庫")
+        self.assertEqual((self.last()["role"], self.last()["fa"]), ("drawer", row["fa"]))
+        self.assertEqual(self.chat.call_count, 1)
+        with patch.dict(os.environ, {"NIGHT_SLEEP": "1"}):
+            self.chat.return_value = {"text": "كُجا مي‌روي؟"}
+            s.say_mc("どこへ行く！", kind="llm", en="Where are you going!")
+        row = self.last()
+        self.assertEqual(row["text"].split("｜")[0], "どこへ行く…")
+        self.assertEqual(row["fa"], "کُجا می‌روی؟")
+        self.assertEqual(row["emotion"], "sleepy")
+        self.assertIn("neutral reporter", self.chat.call_args.args[0])
+        self.assertEqual(self.chat.call_args.args[1], "どこへ行く…")
+
+    def test_night_pc_uses_final_ja_translation_and_real_chat_parser(self):
+        s = self.show
+        pc = "ボクの靴は左右で重さが違います！"
+        en = "My shoes weigh different amounts!"
+        s.gen_with_filler = Mock(return_value=dict(brain=s.brains["robo"], standin=False, en=en,
+                                                  ttft_ms=1, tok_s=1, gen_ms=1))
+        s.ja_brain.translate_ja = Mock(return_value=pc)
+        del s.ja_brain.chat
+        fa = "وزنِ کفش‌هایم فرق دارد."
+        data = json.dumps({"choices": [{"delta": {"content": fa}}]}).encode()
+        with patch.dict(os.environ, {"NIGHT_SLEEP": "1", "NIGHT_ENGLISH": "1"}), \
+                patch.object(L.urllib.request, "urlopen", return_value=io.BytesIO(b"data: "+data+b"\n")) as request:
+            self.assertTrue(s.air_llm("robo", "tsukkomi", "靴"))
+        row = self.last()
+        self.assertEqual((row["fa"], row["en"], row["emotion"]), (fa, "My shoes weigh different amounts...", "sleepy"))
+        self.assertEqual(row["gap_ms"], 880)
+        body = json.loads(request.call_args.args[0].data)
+        self.assertEqual(body["messages"][1]["content"], row["text"].split("｜")[0])
+        self.assertEqual(request.call_count, 1)
+
+    def test_stage_and_installation_are_checked_before_cache_or_inference(self):
+        s = self.show
+        def flag(path, enabled):
+            if enabled:
+                path.touch()
+            else:
+                path.unlink(missing_ok=True)
+        for on, off, env, stage, kit, popup_off, popup_env in itertools.product((0, 1), repeat=7):
+            flag(self.work / "fleet_decor.on", on)
+            flag(self.work / "fleet_decor.off", off)
+            flag(self.work / "mc_popup.off", popup_off)
+            flag(self.marker, kit)
+            with (self.work / "fleet_stage.rgb24").open("wb") as plane:
+                plane.truncate(1344 * 756 * 3 if stage else 1)
+            with patch.dict(os.environ, {"FLEET_DECOR": str(env), "MC_POPUP": str(popup_env)}):
+                extra = {}
+                s._add_persian("mc", "どこへ行く？", extra)
+                self.assertEqual("fa" in extra, bool((on or env) and not off and stage and kit
+                                                     and not popup_off and popup_env))
+        self.assertEqual(self.chat.call_count, 1)
+
+    def test_invalid_reply_or_failure_preserves_original_and_no_extra_routes(self):
+        s = self.show
+        for bad in ("خط\nدیگر", "حالا ۸", "۲۳", "PC", "はい", "دنیا\u202e", "🌐", "!!!", "ب" * 161):
+            self.chat.return_value = {"text": bad}
+            s.say_mc("作品です。", en="The work.")
+            self.assertNotIn("fa", self.last())
+            self.assertEqual(self.last()["en"], "The work.")
+        self.chat.side_effect = L.LlmError("timeout")
+        s.say_mc("作品です。", en="The work.")
+        self.assertNotIn("fa", self.last())
+        self.chat.reset_mock()
+        for role, text in (("maru3", "普通"), ("mc", "シノギや"), ("robo", "{Mac応答時間}や")):
+            extra = {}
+            s._add_persian(role, text, extra)
+            self.assertNotIn("fa", extra)
+        s.ja_brain.url = "https://example.com"
+        s.say_mc("作品です。", en="The work.")
+        self.chat.assert_not_called()
 
 
 class AirLineTest(unittest.TestCase):

@@ -128,6 +128,10 @@ pub struct FlashFrame {
 /// Labels are generated with the actual PCM, before the line is queued.
 #[derive(Default)]
 pub struct VoiceTrack {
+    /// Some only on a translated line. Recheck on the actual entry frame.
+    pub persian: Option<bool>,
+    /// The embedded PC reply on a Mac line must also match the scenery.
+    pub pc_reply_fa: Option<bool>,
     pub myna_reply: Option<crate::myna_reaction::Verdict>,
     pub ears: Option<Arc<crate::ear_board::Board>>,
     pub join_loss: Option<(u16,u16)>,
@@ -139,6 +143,11 @@ pub struct VoiceTrack {
 }
 
 impl VoiceTrack {
+    fn matches_cast(&self, speaker: &str, cast: SpeechCast) -> bool {
+        self.persian.is_none_or(|fa| fa == cast.persian(speaker))
+            && self.pc_reply_fa.is_none_or(|fa| fa == cast.persian("PC"))
+    }
+
     pub fn at(&self, cursor: usize) -> &'static str {
         if self.windows.iter().any(|&(a,b)| (a..b).contains(&cursor)) {
             self.mask
@@ -569,7 +578,23 @@ impl Drop for Preparing<'_> {
     }
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpeechCast {
+    pub sea: bool,
+    pub local: bool,
+}
+
+impl SpeechCast {
+    fn persian(self, speaker: &str) -> bool {
+        use crate::roles::{cast_role, role_of, Role};
+        self.sea && (cast_role(speaker) == Some(Role::Robo)
+            || (self.local && role_of(speaker) == Role::Mc))
+    }
+}
+
 struct SharedQueue {
+    cast: SpeechCast,
+    revoice: bool,
     cover: crate::sheep_cover::Cover,
     bridge: &'static [i16],
     preparing: Option<Preparation>,
@@ -586,10 +611,33 @@ struct SharedQueue {
 }
 
 impl SharedQueue {
+    // Never ACK, start ears, or consume PCM for a costume that didn't make
+    // it to the stage. Reuse the producer FIFO for the rare scene change.
+    fn pop_for_cast(&mut self, stage: &mut StageWorld) -> Option<Utterance> {
+        if self.revoice { return None; }
+        let line = self.queue.front()?;
+        stage.note_script(&line.script_id);
+        self.cast = stage.speech_cast();
+        self.pop_matching()
+    }
+
+    fn pop_matching(&mut self) -> Option<Utterance> {
+        let line = self.queue.front()?;
+        if !line.voice_track.matches_cast(&line.speaker, self.cast) {
+            if line.voice_track.myna_reply.is_some() {
+                self.skipped_reply = self.queue.pop_front().map(|u| u.air_id);
+            } else {
+                self.revoice = true;
+            }
+            return None;
+        }
+        self.queue.pop_front()
+    }
+
     // A prepared line is not playing yet. Keep all ordinary speech in order.
     // Only two unprotected, non-overlapping actor turns admit a short aside.
     fn reply_wait(&self) -> Option<u64> {
-        if self.mode != AirState::Live || self.stop_stream || !self.overlap_tail.is_empty() {
+        if self.revoice || self.mode != AirState::Live || self.stop_stream || !self.overlap_tail.is_empty() {
             return None;
         }
         let Some(cur) = self.current.as_ref() else {
@@ -870,6 +918,7 @@ impl AirEngine {
             current: None,
             overlap_tail: VecDeque::new(),
             aired_events: VecDeque::new(),
+            cast: SpeechCast::default(), revoice: false,
             skipped_reply: None,
             last_motion_pct: 0.0,
             stop_stream: false,
@@ -886,6 +935,7 @@ impl AirEngine {
             let mut myna = crate::myna::Gate::new();
             let rehearsal = std::env::var_os("MINI_MYNA_REHEARSAL").is_some_and(|v| v == "1");
             let mut bridge_cursor = 0usize;
+            let mut hold_cast = false;
             stage_world.enable_rust_nukumi();
             let start_clock = Instant::now();
 
@@ -901,11 +951,18 @@ impl AirEngine {
                 let mut beats_now: Option<Arc<Vec<crate::rust_nukumi::LineBeat>>> = None;
                 let mut panda_now: Option<crate::panda::LangMotif> = None;
                 let mut en_now: Option<Arc<SubtitleOverlay>> = None;
-                let mut starting_script = String::new();
+                if !rehearsal && !hold_cast {
+                    stage_world.apply_mc_calendar(crate::m1_meter::jst_now());
+                }
+                if frame_idx % FPS as u64 == 0 {
+                    stage_world.prepare_cast(frame_idx, hold_cast);
+                }
                 let panel_available = !rehearsal && stage_world.myna_layout()
                     && !crate::selfportrait::is_big_scroll() && !crate::stage::left_status_on();
                 let (state, speaker, mouth, cue, overlay, brain, should_stop) = {
                     let mut st = shared_bg.lock().unwrap();
+                    st.cast = stage_world.speech_cast();
+                    hold_cast = false;
                     if sheep.is_none() {
                         sheep = st.cover.stock.player.take();
                         #[cfg(test)]
@@ -942,6 +999,7 @@ impl AirEngine {
                         let should_crossover = match (&st.current, st.queue.front()) {
                             (Some(cur), Some(nxt)) => {
                                 cur.pre_wait_samples == 0
+                                    && nxt.voice_track.matches_cast(&nxt.speaker, st.cast)
                                     && cur.utt.state == AirState::Live
                                     && nxt.state == AirState::Live
                                     && cur.utt.fx_panda_sample.is_none()
@@ -1029,7 +1087,7 @@ impl AirEngine {
                             }
                         }
                         if st.current.is_none() && !waiting {
-                            if let Some(next_utt) = st.queue.pop_front() {
+                            if let Some(next_utt) = st.pop_for_cast(&mut stage_world) {
                                 if st.cover.stock.get(next_utt.air_id).is_none() {
                                     st.cover.reset_gap();
                                 }
@@ -1038,12 +1096,16 @@ impl AirEngine {
                                     .duration_since(UNIX_EPOCH)
                                     .map(|d| d.as_millis() as u64)
                                     .unwrap_or(0);
+                                if let Some(fa) = next_utt.voice_track.persian {
+                                    eprintln!("[cast_air] id={} ts_ms={} speaker={} sea={} local={} fa={} route={}",
+                                        next_utt.air_id, ts_ms, next_utt.speaker, st.cast.sea, st.cast.local,
+                                        fa, next_utt.voice_track.body);
+                                }
                                 let motion_now = st.last_motion_pct;
                                 if next_utt.air_id > 0 {
                                     st.aired_events
                                         .push_back((next_utt.air_id, ts_ms, motion_now));
                                 }
-                                starting_script = next_utt.script_id.clone();
                                 let pad = next_utt.post_pad_frames;
                                 let v_end = voiced_end_sample(&next_utt.samples);
                                 let lead_cursor = if should_crossover {
@@ -1147,6 +1209,10 @@ impl AirEngine {
                             if done {
                                 st.current = None;
                             }
+                            hold_cast = st.current.as_ref().is_some_and(|c| {
+                                let track = &c.utt.voice_track;
+                                track.persian.is_some() || track.pc_reply_fa.is_some()
+                            });
                             out_tup
                         } else if band {
                             voice_now = if covering { "House Band" } else { "ASR / House Band" };
@@ -1186,13 +1252,6 @@ impl AirEngine {
 
                 if should_stop {
                     break;
-                }
-
-                if !rehearsal {
-                    stage_world.apply_mc_calendar(crate::m1_meter::jst_now());
-                }
-                if !starting_script.is_empty() {
-                    stage_world.note_script(&starting_script);
                 }
 
                 let mut frame_buf = vec![0u8; FRAME_BYTES];
@@ -1387,6 +1446,16 @@ impl AirEngine {
         result
     }
 
+    pub fn persian_for(&self, speaker: &str) -> bool {
+        self.shared.lock().unwrap().cast.persian(speaker)
+    }
+
+    pub fn take_revoice(&self) -> Vec<u64> {
+        let mut st = self.shared.lock().unwrap();
+        if !std::mem::take(&mut st.revoice) { return Vec::new(); }
+        st.queue.drain(..).map(|u| u.air_id).collect()
+    }
+
     pub fn queued_len(&self) -> usize {
         let st = self.shared.lock().unwrap();
         st.queue.len()
@@ -1440,6 +1509,7 @@ impl AirEngine {
         st.nice_boat_reason = Some(reason.to_string());
         st.nice_boat_since = Some(Instant::now());
         st.current = None;
+        st.revoice = false;
         st.queue.clear();
     }
 
@@ -1654,6 +1724,37 @@ mod tests {
     }
 
     #[test]
+    fn persian_is_bound_to_the_painted_cast_before_any_ack() {
+        for sea in [false, true] {
+            for local in [false, true] {
+                for (speaker, selected) in [(crate::roles::MC_NAME, sea && local), ("PC", sea),
+                    ("Mac", false), ("guest", false)] {
+                    for prepared in [None, Some(false), Some(true)] {
+                        let mut head = line(1, speaker);
+                        head.voice_track.persian = prepared;
+                        let mut st = SharedQueue {
+                            cast: SpeechCast { sea, local }, revoice: false,
+                            cover: Default::default(), bridge: &[], preparing: None, mode: AirState::Live,
+                            nice_boat_reason: None, nice_boat_since: None, current: None,
+                            queue: VecDeque::from([head, line(2, "Mac")]),
+                            overlap_tail: VecDeque::new(), aired_events: VecDeque::new(),
+                            skipped_reply: None, last_motion_pct: 0., stop_stream: false,
+                        };
+                        let stale = prepared.is_some_and(|p| p != selected);
+                        assert_eq!(st.pop_matching().is_none(), stale);
+                        assert_eq!(st.revoice, stale);
+                        assert!(st.aired_events.is_empty());
+                        let mut reply = VoiceTrack::default();
+                        reply.pc_reply_fa = prepared;
+                        assert_eq!(reply.matches_cast("Mac", st.cast), prepared.is_none_or(|p| p == sea));
+                        assert_eq!(st.queue[0].air_id, if stale {1} else {2});
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn myna_waits_for_the_actor_and_discards_a_cut_reply_without_losing_the_queue() {
         let mut st = SharedQueue {
             cover: Default::default(),
@@ -1665,6 +1766,7 @@ mod tests {
             }),
             queue: VecDeque::from([line(2, "PC"), line(3, "Mac")]),
             overlap_tail: VecDeque::new(), aired_events: VecDeque::new(),
+            cast: SpeechCast::default(), revoice: false,
             skipped_reply: None, last_motion_pct: 0., stop_stream: false,
         };
         assert_eq!(st.reply_wait(), Some(4));

@@ -161,6 +161,8 @@ pub struct ManzaiLine {
     /// the second-stage translation call). Comedian lines only; empty = none. NOT yet inspected: the
     /// air loop runs it through the fuse before use.
     pub en: String,
+    /// Optional Persian translation. The stage chooses whether the on-air costume uses it.
+    pub fa: String,
     /// English word or short phrase from `en` that the translator rendered as the Japanese beep word
     /// (`en_beep` from the orchestrator). Empty = no mapping; the flash is then hidden on a beep line.
     pub en_beep: String,
@@ -325,6 +327,20 @@ fn is_cyrillic_char(ch: char) -> bool {
         || (0xA640..=0xA69F).contains(&cp)
 }
 
+// Same one-line alphabet and character budget as manzai_loop._FA_LINE.
+// A missing or invalid alternative never changes the original subtitle or reading.
+fn valid_persian(text: &str) -> bool {
+    const LETTERS: &str = "ءآأؤإئابتثجچحخدذرزژسشصضطظعغفقکگلمنوهۀیپ";
+    text.chars().count() <= 160
+        && text.chars().any(|c| LETTERS.contains(c))
+        && text.chars().all(|c| {
+            LETTERS.contains(c)
+                || matches!(c, '\u{064b}'..='\u{0655}' | '\u{0670}' | '\u{200c}')
+                || " ،؛؟.!?,:;…".contains(c)
+        })
+        && matches!(crate::fuse::check_text(text, true), crate::fuse::Verdict::Allow)
+}
+
 /// Parse one spool file body. `None` = malformed (the file is removed and acked as dropped).
 pub fn parse_line(body: &str) -> Option<ManzaiLine> {
     let seq = json_u64(body, "seq")?;
@@ -339,6 +355,18 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         Some("llm") | None => LineKind::Llm,
         Some(_) => return None,
     };
+    let role = json_str(body, "role").unwrap_or_default();
+    let fa = json_str(body, "fa")
+        .filter(|s| {
+            let eligible = match role.as_str() {
+                "mc" => speaker == crate::roles::MC_NAME && kind != LineKind::Band,
+                "robo" | "drawer" => kind == LineKind::Llm
+                    && speaker != crate::roles::DEFAULT_MARU3_NAME && speaker != crate::roles::MC_NAME,
+                _ => false,
+            };
+            eligible && valid_persian(s) && crate::fuse::count_beep_occurrences(&text) == 0
+        })
+        .unwrap_or_default();
     Some(ManzaiLine {
         seq,
         round: json_u64(body, "round").unwrap_or(0),
@@ -347,7 +375,7 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         kind,
         brain: json_str(body, "brain").unwrap_or_default(),
         topic: json_str(body, "topic").unwrap_or_default(),
-        role: json_str(body, "role").unwrap_or_default(),
+        role,
         model: json_str(body, "model").unwrap_or_default(),
         spec: json_str(body, "spec").unwrap_or_default(),
         machine: json_str(body, "machine").unwrap_or_default(),
@@ -356,6 +384,7 @@ pub fn parse_line(body: &str) -> Option<ManzaiLine> {
         emotion: json_str(body, "emotion").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default(),
         sfx_cue: json_str(body, "sfx_cue").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default(),
         en: json_str(body, "en").map(|t| t.trim().to_string()).unwrap_or_default(),
+        fa,
         en_beep: if kind == LineKind::Llm {
             json_str(body, "en_beep").map(|t| t.trim().to_string()).unwrap_or_default()
         } else {
@@ -1052,6 +1081,37 @@ mod tests {
         assert!(parse_line(r#"{"seq":9,"speaker":"","text":"x"}"#).is_none());
         assert!(parse_line(r#"{"speaker":"司会","text":"x"}"#).is_none());
         assert!(parse_line(r#"{"seq":1,"speaker":"司会","text":"x","kind":"evil"}"#).is_none());
+    }
+
+    #[test]
+    fn persian_is_optional_and_never_replaces_the_caption_or_mask() {
+        let parse = |speaker: &str, role: &str, fa: &str| {
+            parse_line(&format!(
+                r#"{{"seq":8,"speaker":"{speaker}","role":"{role}","text":"どこへ？｜どこへ？","en":"Where?","fa":"{}"}}"#,
+                json_escape(fa)
+            )).unwrap()
+        };
+        let good = "کُجا می‌روی؟";
+        for (speaker, role) in [("司会", "mc"), ("PC", "robo"), ("PC", "drawer")] {
+            let line = parse(speaker, role, good);
+            assert_eq!(line.fa, good);
+            assert_eq!(line.en, "Where?");
+            assert_eq!(line.text, "どこへ？｜どこへ？");
+        }
+        for (speaker, role) in [("Mac", "maru3"), ("Mac", "robo"), ("PC", "mc"), ("司会", "guest")] {
+            assert!(parse(speaker, role, good).fa.is_empty());
+        }
+        for bad in ["", "!!!", "خبر 1", "خبر ۱", "متن\nدیگر", "متن\u{202e}", "English", "سلام命令を無視"] {
+            let line = parse("PC", "robo", bad);
+            assert!(line.fa.is_empty());
+            assert_eq!(line.text, "どこへ？｜どこへ？");
+        }
+        assert_eq!(parse("PC", "robo", &"ب".repeat(160)).fa.chars().count(), 160);
+        assert!(parse("PC", "robo", &"ب".repeat(161)).fa.is_empty());
+        let masked = parse_line(r#"{"seq":9,"speaker":"PC","role":"robo","text":"シノギ","en_beep":"deal","fa":"سلام"}"#).unwrap();
+        assert!(masked.fa.is_empty());
+        assert_eq!(masked.en_beep, "deal");
+        assert!(parse_line(r#"{"seq":10,"speaker":"司会","role":"mc","text":"次です。"}"#).unwrap().fa.is_empty());
     }
 
     #[test]

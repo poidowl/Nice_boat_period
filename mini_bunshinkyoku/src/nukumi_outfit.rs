@@ -543,6 +543,13 @@ impl OutfitCursor {
     /// A later script with a different id advances by 1 (mod N looks in the active ring).
     /// Empty `script_id` (comments, tests) is ignored.
     pub fn note_script(&mut self, script_id: &str) -> bool {
+        if script_id.is_empty() || self.last_script == script_id { return false; }
+        let advanced = self.select_script(script_id);
+        self.save();
+        advanced
+    }
+
+    pub(crate) fn select_script(&mut self, script_id: &str) -> bool {
         if script_id.is_empty() {
             return false;
         }
@@ -565,7 +572,6 @@ impl OutfitCursor {
                 prev, self.key(), script_id
             );
         }
-        self.save();
         advanced
     }
 

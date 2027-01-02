@@ -582,6 +582,8 @@ pub struct StageWorld {
     rust_nukumi_off: bool,
     // The popup may still be visible well after the last MC line.
     mc_drawn: bool,
+    fleet_on: bool,
+    cast_frame: Option<u64>,
     pending_mc_script: Option<String>,
     /// Per-speaker mouths (`MOUTH_SPLIT`); refreshed once a second.
     mouth_split: bool,
@@ -773,6 +775,8 @@ impl StageWorld {
             rust_nukumi: None,
             rust_nukumi_off: false,
             mc_drawn: false,
+            fleet_on: false,
+            cast_frame: None,
             pending_mc_script: None,
             mouth_split: crate::roles::mouth_split_env_allows(),
             lip: None,
@@ -1016,6 +1020,37 @@ impl StageWorld {
         self.update_motion_metric(buf);
     }
 
+    // Resolve the same switches used to paint the actors, before the mixer
+    // commits a prepared line. A costume change takes effect between lines.
+    pub(crate) fn prepare_cast(&mut self, frame: u64, hold: bool) {
+        if self.cast_frame == Some(frame) { return; }
+        self.cast_frame = Some(frame);
+        if hold { return; }
+        #[cfg(test)]
+        let pinned = self.layout_pinned;
+        #[cfg(not(test))]
+        let pinned = false;
+        if !pinned { self.layout_on = crate::layout::switch_on_now(); }
+        self.fleet_on = crate::fleet::enabled(frame);
+        self.rust_nukumi_off = rust_nukumi_off_now();
+        let sea = self.sea().is_some();
+        if let Some(rn) = self.rust_nukumi.as_mut() {
+            rn.set_reporter_look(sea);
+        }
+    }
+
+    fn sea(&self) -> Option<&'static [u8]> {
+        crate::fleet::sea_set().filter(|_| self.fleet_on && self.layout_on)
+    }
+
+    pub(crate) fn speech_cast(&self) -> crate::air::SpeechCast {
+        crate::air::SpeechCast {
+            sea: self.sea().is_some(),
+            local: !self.rust_nukumi_off && self.rust_nukumi.as_ref()
+                .is_some_and(|rn| rn.look().key == "press_local"),
+        }
+    }
+
     pub fn step_and_render(
         &mut self,
         buf: &mut [u8],
@@ -1046,13 +1081,7 @@ impl StageWorld {
             if !pinned {
                 self.avatar_on = crate::avatar::switch_on_now();
             }
-            #[cfg(test)]
-            let layout_pinned = self.layout_pinned;
-            #[cfg(not(test))]
-            let layout_pinned = false;
-            if !layout_pinned {
-                self.layout_on = crate::layout::switch_on_now();
-            }
+            self.prepare_cast(frame_idx, false);
             #[cfg(test)]
             let sign_pinned = self.studio_sign_pinned;
             #[cfg(not(test))]
@@ -1197,7 +1226,6 @@ impl StageWorld {
         let (drama, _) = self.face_chords(state, is_mc, cue.mood);
         if let Some(rn) = self.rust_nukumi.as_mut() {
             if frame_idx % (FPS as u64) == 0 {
-                self.rust_nukumi_off = rust_nukumi_off_now();
                 self.drama_off = drama_off_now();
                 self.line_act_off = line_act_off_now();
             }
@@ -1436,14 +1464,9 @@ impl StageWorld {
             }
         }
 
-        let fleet_on = crate::fleet::enabled(frame_idx);
+        let fleet_on = self.fleet_on;
         let studio_left = CROP_CENTRE_X - CROP_HALF_W + dx;
-        let sea = crate::fleet::sea_set().filter(|_| fleet_on && self.layout_on);
-        if frame_idx % FPS as u64 == 0 {
-            if let Some(rn) = self.rust_nukumi.as_mut() {
-                rn.set_reporter_look(sea.is_some());
-            }
-        }
+        let sea = self.sea();
         if fleet_on && sea.is_none() {
             crate::fleet::star_chart(buf, frame_idx, studio_left);
         }
@@ -1779,7 +1802,6 @@ impl StageWorld {
         let (drama, drama_shows) = self.face_chords(state, is_mc, cue.mood);
         if let Some(rn) = self.rust_nukumi.as_mut() {
             if frame_idx % (FPS as u64) == 0 {
-                self.rust_nukumi_off = rust_nukumi_off_now();
                 self.drama_off = drama_off_now();
                 self.line_act_off = line_act_off_now();
             }
