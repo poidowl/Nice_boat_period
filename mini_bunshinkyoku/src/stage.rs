@@ -1438,7 +1438,13 @@ impl StageWorld {
 
         let fleet_on = crate::fleet::enabled(frame_idx);
         let studio_left = CROP_CENTRE_X - CROP_HALF_W + dx;
-        if fleet_on {
+        let sea = crate::fleet::sea_set().filter(|_| fleet_on && self.layout_on);
+        if frame_idx % FPS as u64 == 0 {
+            if let Some(rn) = self.rust_nukumi.as_mut() {
+                rn.set_reporter_look(sea.is_some());
+            }
+        }
+        if fleet_on && sea.is_none() {
             crate::fleet::star_chart(buf, frame_idx, studio_left);
         }
 
@@ -1549,6 +1555,14 @@ impl StageWorld {
                 fleet_on,
             );
         }
+        // This plate already includes both hulls. Place it and the live faces
+        // behind props and guests, before the existing lens and the HUD.
+        if let Some(photo) = sea {
+            self.draw_fleet_reference(
+                buf, dx, company_bow_dy, frame_idx, blink, is_nukumi, is_robo,
+                mouth_open, state, cue, eff_cast_mood, Some(photo),
+            );
+        }
         if self.night_sleep_on && self.studio_sign_on {
             let band_x0 = CROP_CENTRE_X + dx - CROP_HALF_W;
             let band_x1 = CROP_CENTRE_X + dx + CROP_HALF_W;
@@ -1627,10 +1641,10 @@ impl StageWorld {
         // that picture. Spill is covered, then the thinking columns and the HUD sit in
         // screen space so they do not pan or zoom.
         self.apply_viewfinder_zoom(buf, view_dx, overscan);
-        if fleet_on {
+        if fleet_on && sea.is_none() {
             self.draw_fleet_reference(
                 buf, view_dx, company_bow_dy, frame_idx, blink, is_nukumi, is_robo,
-                mouth_open, state, cue, eff_cast_mood,
+                mouth_open, state, cue, eff_cast_mood, None,
             );
         }
     }
@@ -1649,37 +1663,41 @@ impl StageWorld {
         state: AirState,
         cue: &SceneCue,
         mac_mood: ActingMood,
+        photo: Option<&[u8]>,
     ) {
         // In the ensemble shot the photographic center is fixed. On a speaker
         // pan, move the whole reference to that face without changing its shape.
         let pan = (self.camera_x - GUEST_MARK_X) / (ROBO_MARK_X - GUEST_MARK_X);
-        let reference_pan = 576.0 + pan * if pan < 0.0 { 83.0 } else { 129.0 };
-        let frame = crate::fleet::ReferenceFrame::new(
-            CROP_CENTRE_X + view_dx,
-            CROP_HALF_W,
-            reference_pan,
-            self.camera_zoom / ZOOM_PULL,
-            bow_y,
-        );
-        // These costume layers already contain the approved perspective. The
-        // studio lens has run, and the MC and screen-space UI still draw later.
-        frame.draw(buf);
-
-        // Match the coordinates of the approved faces on the original plane.
-        let mac_face = frame.scale * (142.0 / 144.0);
+        let center = CROP_CENTRE_X + view_dx;
+        let (frame, mac, pc) = if let Some(rgb) = photo {
+            // Anchor the eyes to the photographed bows. Compensate for the
+            // pull-back so even the wide shot covers the entire camera crop.
+            let scale = 0.47 / self.camera_zoom.min(1.48);
+            let frame = crate::fleet::ReferenceFrame::sea(center, pan, scale);
+            frame.paint_sea(buf, rgb);
+            (frame, (332., 399., 1.62), (797., 369., 1.61))
+        } else {
+            let reference_pan = 576.0 + pan * if pan < 0.0 { 83.0 } else { 129.0 };
+            let frame = crate::fleet::ReferenceFrame::new(
+                center, CROP_HALF_W, reference_pan, self.camera_zoom / ZOOM_PULL, bow_y,
+            );
+            frame.draw(buf);
+            (frame, (422., 263., 142.0 / 144.0), (619., 277., 171.0 / 132.0))
+        };
+        let mac_face = frame.scale * mac.2;
         let mac_cast = mac_face / 0.88;
-        let nx = frame.x(422.0) + 72.0 * mac_face - 57.0 * mac_cast;
-        let ny = frame.y(263.0) - 33.0 * mac_face - 47.0 * mac_cast;
+        let nx = frame.x(mac.0) + 72.0 * mac_face - 57.0 * mac_cast;
+        let ny = frame.y(mac.1) - 33.0 * mac_face - 47.0 * mac_cast;
         draw_nukumi(
             buf, nx.round() as i32, ny.round() as i32, mac_cast / MAC_SIZE_BOOST,
             is_nukumi || self.night_sleep_on, blink,
             if is_nukumi { mouth_open } else { 0.0 }, mac_mood, frame_idx, true,
         );
 
-        let pc_face = frame.scale * (171.0 / 132.0);
+        let pc_face = frame.scale * pc.2;
         let pc_cast = pc_face / 0.94;
-        let rx = frame.x(619.0) + 66.0 * pc_face + 60.0 * pc_cast;
-        let ry = frame.y(277.0) - 24.0 * pc_face - 51.0 * pc_cast;
+        let rx = frame.x(pc.0) + 66.0 * pc_face + 60.0 * pc_cast;
+        let ry = frame.y(pc.1) - 24.0 * pc_face - 51.0 * pc_cast;
         let mut sleepy_cue;
         let pc_cue = if self.night_sleep_on {
             sleepy_cue = cue.clone();
@@ -1757,7 +1775,7 @@ impl StageWorld {
 
         draw_thinking_columns(buf);
 
-        // MC popup: slides in from the right edge into the right column (over the studio picture, behind the M1 status display).
+        // The popup stays in the studio column. Mirror its travel for the left reporter, never her artwork or type.
         let (drama, drama_shows) = self.face_chords(state, is_mc, cue.mood);
         if let Some(rn) = self.rust_nukumi.as_mut() {
             if frame_idx % (FPS as u64) == 0 {
@@ -1783,8 +1801,13 @@ impl StageWorld {
                 self.mc_popup.tick(is_mc || drama_shows, t_ms, frame_idx);
                 // Keep lip-sync running even while she is off-screen.
                 let vis = self.mc_popup.visual();
-                let (bx, by) = layout::mc_box_at(vis);
-                let bx_f = layout::mc_box_x_f32(vis);
+                let west = rn.look().key == "press_west";
+                let mc_w = (crate::rust_nukumi::SPRITE_W as f32 * MC_SCALE).round() as i32;
+                let mut bx_f = layout::mc_box_x_f32(vis);
+                if west {
+                    bx_f = (layout::STUDIO_X0 + layout::STUDIO_X1 - mc_w) as f32 - bx_f;
+                }
+                let (bx, by) = (bx_f.round() as i32, layout::MC_PARK_Y);
                 // ④ 間: one last look at the lens as she starts to leave.
                 rn.set_leaving(self.mc_popup.leaving());
                 // step() returns the un-shifted origin; subpixel sway, head tilt and breath are applied inside draw_ex.
@@ -1798,8 +1821,7 @@ impl StageWorld {
                     // The caption band keeps the right column's own edges (as when she stood still); it is as wide as
                     // the column and centred over her, so it wipes in and out at the column edge with her slide.
                     let cclip = layout::caption_clip();
-                    let mc_w = (crate::rust_nukumi::SPRITE_W as f32 * MC_SCALE).round() as i32;
-                    let cap_x = (bx + mc_w / 2 - (cclip.1 - cclip.0) / 2).clamp(cclip.0, cclip.1);
+                    let cap_x = bx + mc_w / 2 - (cclip.1 - cclip.0) / 2;
                     layout::draw_caption_for(buf, cap_x, by, cclip.0, cclip.1, look.name, look.name_en);
                 }
             }
@@ -2162,7 +2184,7 @@ impl StageWorld {
                 let dx = x as f32 - ax;
                 let radial = 1.0 + bend * (dx * dx + dy * dy);
                 let factor = row_inv * radial;
-                let px = sample_bilinear(&self.zoom_scratch, ax + dx * factor - overscan as f32, ay + dy * factor);
+                let px = sample_bilinear::<WIDTH, HEIGHT>(&self.zoom_scratch, ax + dx * factor - overscan as f32, ay + dy * factor);
                 let d = ((y as usize) * WIDTH + (x as usize)) * 3;
                 buf[d..d + 3].copy_from_slice(&px);
             }
@@ -5823,7 +5845,7 @@ fn view_x(world_x: f32, camera_x: f32) -> i32 {
     (world_x + CROP_CENTRE_X as f32 - camera_x).round() as i32
 }
 
-fn sample_bilinear(src: &[u8], x: f32, y: f32) -> [u8; 3] {
+pub(crate) fn sample_bilinear<const WIDTH: usize, const HEIGHT: usize>(src: &[u8], x: f32, y: f32) -> [u8; 3] {
     let max_x = (WIDTH - 1) as f32;
     let max_y = (HEIGHT - 1) as f32;
     // A pull-back can see beyond the rendered set. Use the surrounding
@@ -7062,6 +7084,34 @@ mod tests {
             } else {
                 assert!(right_height > 1.15 * left_height);
                 assert!(quad[1][1] < quad[0][1] && quad[3][1] < quad[2][1]);
+            }
+        }
+    }
+
+    #[test]
+    fn sea_fleet_speaking_moves_only_the_correct_side() {
+        let mut world = StageWorld::new();
+        world.night_sleep_on = false;
+        let plate = vec![95; 1344 * 756 * 3];
+        let dx = crate::layout::STUDIO_DX;
+        let mid = (CROP_CENTRE_X + dx) as usize;
+        let cue = SceneCue::default();
+        for mac in [true, false] {
+            let render = |open| {
+                let mut buf = vec![0; FRAME_BYTES];
+                world.draw_fleet_reference(&mut buf, dx, 0, 1, false, mac, !mac,
+                    open, AirState::Live, &cue, cue.mood, Some(&plate));
+                buf
+            };
+            let shut = render(0.0);
+            let open = render(0.9);
+            assert!(shut != open);
+            for (i, (a, b)) in shut.iter().zip(&open).enumerate() {
+                if a != b {
+                    let x = (i / 3) % WIDTH;
+                    assert!(x.abs_diff(mid) < CROP_HALF_W as usize);
+                    assert_eq!(x < mid, mac);
+                }
             }
         }
     }

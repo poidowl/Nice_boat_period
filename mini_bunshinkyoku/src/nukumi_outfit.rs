@@ -449,15 +449,22 @@ fn special_env_allows() -> bool {
     std::env::var("RUST_NUKUMI_SPECIAL").as_deref() != Ok("0")
 }
 
+/// Only selectable alongside the maritime set. Keep the 133-look Canvas catalog intact.
+const REPORTERS: [Look; 2] = [
+    Look { key: "press_west", name: "西側レポーター", name_en: "Western reporter" },
+    Look { key: "press_local", name: "現地レポーター", name_en: "Local reporter" },
+];
+
+fn special_allowed(paths: &NukumiPaths) -> bool {
+    special_env_allows() && !paths.state_file.parent()
+        .is_some_and(|dir| dir.join("rust_nukumi_special.off").exists())
+}
+
 /// Active rotation ring for this cursor: the special 5-outfit ring unless switched off via
 /// `<work>/rust_nukumi_special.off` or `RUST_NUKUMI_SPECIAL=0` (or none of its looks are baked).
 pub fn rotation_looks(paths: &NukumiPaths) -> Vec<Look> {
     let baked = baked_looks(&paths.assets_dir);
-    let off = paths
-        .state_file
-        .parent()
-        .is_some_and(|d| d.join("rust_nukumi_special.off").exists());
-    if special_env_allows() && !off {
+    if special_allowed(paths) {
         let special: Vec<Look> = SPECIAL_ROTATION
             .iter()
             .filter_map(|&k| baked.iter().find(|l| l.key == k).copied())
@@ -474,6 +481,8 @@ pub fn rotation_looks(paths: &NukumiPaths) -> Vec<Look> {
 pub struct OutfitCursor {
     pub paths: NukumiPaths,
     key: String,
+    // Temporary on-set costume. Never replace the underlying saved rotation key.
+    reporter: Option<usize>,
     last_script: String,
 }
 
@@ -490,15 +499,32 @@ impl OutfitCursor {
         Self {
             paths,
             key,
+            reporter: None,
             last_script,
         }
     }
 
+    pub(crate) fn set_reporter(&mut self, enabled: bool) -> bool {
+        let enabled = enabled && special_allowed(&self.paths);
+        if enabled == self.reporter.is_some() {
+            return false;
+        }
+        if enabled && (!rotate_env_allows() || self.paths.rotate_off_file.exists()
+            || !REPORTERS.iter().all(|l| look_is_baked(&self.paths.assets_dir, l.key))) {
+            return false;
+        }
+        self.reporter = enabled.then_some(0);
+        true
+    }
+
     pub fn key(&self) -> &str {
-        &self.key
+        self.reporter.map_or(self.key.as_str(), |i| REPORTERS[i].key)
     }
 
     pub fn look(&self) -> Look {
+        if let Some(i) = self.reporter {
+            return REPORTERS[i];
+        }
         look_by_key(&self.key).unwrap_or(Look {
             key: "gingham",
             name: "ギンガムチェック",
@@ -524,7 +550,7 @@ impl OutfitCursor {
             return false;
         }
         let first = self.last_script.is_empty();
-        let prev = self.key.clone();
+        let prev = self.key().to_owned();
         self.last_script = script_id.to_string();
         let advanced = if first {
             false
@@ -536,7 +562,7 @@ impl OutfitCursor {
         if advanced {
             eprintln!(
                 "[mini_bunshinkyoku] nukumi outfit: {} -> {} ({})",
-                prev, self.key, script_id
+                prev, self.key(), script_id
             );
         }
         self.save();
@@ -545,6 +571,10 @@ impl OutfitCursor {
 
     /// Advance to the next look in the active rotation ring, wrapping. Returns whether the key changed.
     pub fn advance(&mut self) -> bool {
+        if let Some(i) = self.reporter {
+            self.reporter = special_allowed(&self.paths).then_some((i + 1) % REPORTERS.len());
+            return true;
+        }
         let rot = rotation_looks(&self.paths);
         if rot.is_empty() {
             return false;
@@ -1294,7 +1324,7 @@ mod tests {
             !shards.is_empty() || dir.join("itsumo.rnk").is_file(),
             "need wardrobe_*.rnpz / wardrobe_*.rnp or loose baked looks"
         );
-        for look in looks() {
+        for look in looks().iter().chain(&REPORTERS) {
             assert!(
                 look_is_baked(&dir, look.key),
                 "missing baked look {}",
@@ -1362,8 +1392,8 @@ mod tests {
         for ch in "衣装：Outfit: Travel show Macの自画像 Macが描いたPC コメントルーレット Macが描いた注文絵 Macが書いた占いその確率、ワシが出したくないな。".chars() {
             assert!(glyph_index(ch).is_some(), "missing glyph for {ch}");
         }
-        // Every character in all 128 bilingual outfit captions has a baked glyph (base or extended kanji).
-        for l in looks() {
+        // The wardrobe and on-set costumes use the same bilingual caption font.
+        for l in looks().iter().chain(&REPORTERS) {
             let (ja, en) = outfit_caption(*l);
             for ch in ja.chars().chain(en.chars()) {
                 assert!(

@@ -60,7 +60,7 @@ pub fn load_look(assets_dir: &Path, key: &str) -> Option<Arc<Assets>> {
 /// Looks whose headwear / veil / mask covers her side hair, so a loose strand makes no sense there.
 /// The automatic check in [`strand_fit`] catches most of these; this names the ones it can't
 /// tell apart from hair (e.g. a hair-coloured bonnet).
-const STRAND_OFF_LOOKS: &[&str] = &["abaya", "luchador", "sparring", "dutch", "ginga_pilot"];
+const STRAND_OFF_LOOKS: &[&str] = &["abaya", "luchador", "sparring", "dutch", "ginga_pilot", "press_west", "press_local"];
 
 const LAYERS_TXT: &str = include_str!("../assets/rust_nukumi/gingham.rnk");
 const PARTS_TXT: &str = include_str!("../assets/rust_nukumi/gingham_parts.txt");
@@ -3507,6 +3507,16 @@ impl RustNukumi {
             })
     }
 
+    /// Match the active set without overriding an ongoing calendar costume.
+    pub(crate) fn set_reporter_look(&mut self, enabled: bool) {
+        let Some(cur) = self.outfit.as_mut() else { return };
+        if self.calendar_look.is_none() && cur.set_reporter(enabled) {
+            if let Some(a) = load_look(&cur.paths.assets_dir, cur.key()) {
+                self.assets = a;
+            }
+        }
+    }
+
     /// When a new on-air script starts, advance the outfit (one step, wrap) and swap
     /// the baked layer reference. No extra work on subsequent frames.
     pub fn note_script(&mut self, script_id: &str) {
@@ -5226,6 +5236,44 @@ mod tests {
             }
         }
         assert!(changed > 50_000, "she is visible ({changed} px)");
+    }
+
+    #[test]
+    fn reporter_pair_tracks_scripts_and_yields_to_calendar_and_switches() {
+        let work = nukumi_outfit::test_work_dir("press");
+        let paths = NukumiPaths::for_tests(&work);
+        let mut rn = RustNukumi::with_wardrobe(paths.clone()).unwrap();
+        let saved = rn.look();
+        rn.set_reporter_look(true);
+        rn.note_script("shelf:a");
+        assert_eq!(rn.look().key, "press_west");
+        let first = rn.assets.id;
+        rn.set_reporter_look(true);
+        rn.note_script("shelf:a");
+        assert_eq!(rn.assets.id, first);
+        rn.note_script("shelf:b");
+        assert_eq!(rn.look().key, "press_local");
+        assert_ne!(rn.assets.id, first);
+        rn.set_calendar_look(Some("furisode"));
+        rn.note_script("shelf:c");
+        rn.set_reporter_look(true);
+        assert_eq!(rn.look().key, "furisode");
+        rn.set_calendar_look(None);
+        assert_eq!(rn.look().key, "press_local");
+        rn.note_script("shelf:c");
+        assert_eq!(rn.look().key, "press_west");
+        std::fs::write(&paths.rotate_off_file, b"").unwrap();
+        rn.note_script("shelf:d");
+        assert_eq!(rn.look().key, "press_west");
+        std::fs::remove_file(&paths.rotate_off_file).unwrap();
+        rn.set_reporter_look(false);
+        assert_eq!(rn.look(), saved);
+        rn.set_reporter_look(true);
+        assert_eq!(rn.look().key, "press_west");
+        std::fs::write(work.join("rust_nukumi_special.off"), b"").unwrap();
+        rn.set_reporter_look(true);
+        assert_eq!(rn.look(), saved);
+        let _ = std::fs::remove_dir_all(work);
     }
 
     #[test]

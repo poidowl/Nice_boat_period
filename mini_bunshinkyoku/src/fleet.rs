@@ -14,8 +14,24 @@ pub(crate) use reference::ReferenceFrame;
 static SWITCHES: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
 static ENV_ON: OnceLock<bool> = OnceLock::new();
 static ON: AtomicBool = AtomicBool::new(false);
+static SEA_SET: OnceLock<Vec<u8>> = OnceLock::new();
+
+pub(crate) fn sea_set() -> Option<&'static [u8]> {
+    SEA_SET.get().map(Vec::as_slice)
+}
 
 pub fn set_work_dir(dir: PathBuf) {
+    // The photo stays in the operator's work directory, outside the public build.
+    // Never read the large plane on the frame loop. A missing/partial file keeps the old fleet.
+    let path = dir.join("fleet_stage.rgb24");
+    const LEN: usize = reference::SEA_W * reference::SEA_H * 3;
+    if path.metadata().is_ok_and(|m| m.is_file() && m.len() == LEN as u64) {
+        if let Ok(photo) = std::fs::read(path) {
+            if photo.len() == LEN {
+                let _ = SEA_SET.set(photo);
+            }
+        }
+    }
     let _ = SWITCHES.set((dir.join("fleet_decor.on"), dir.join("fleet_decor.off")));
 }
 
