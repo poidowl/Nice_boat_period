@@ -60,17 +60,32 @@ class SimmerGovernor:
         self._persist(reason)
         return prev, self.level, reason
 
-    def cap_level(self) -> int | None:
+    def watch_off(self) -> bool:
+        return (Path.home() / "nukumi_autofix" / "air_watch.off").exists()
+
+    def _cap(self) -> dict:
         """<work>/simmer_cap.json {"max_level": N, "until_ts_ms": T} が有効なら N を返す（air_watch が書く）。"""
         if self.work is None:
-            return None
+            return {}
         try:
             d = json.loads((self.work / "simmer_cap.json").read_text(encoding="utf-8"))
-            if time.time() * 1000 < float(d.get("until_ts_ms", 0)):
-                return max(0, min(MAX_LEVEL, int(d.get("max_level", MAX_LEVEL))))
+            if isinstance(d, dict) and time.time() * 1000 < float(d.get("until_ts_ms", 0)):
+                if d.get("set_by") == "air_watch" and self.watch_off():
+                    return {}
+                return d
         except (OSError, ValueError, TypeError):
             pass
-        return None
+        return {}
+
+    def supply_relief(self) -> bool:
+        d = self._cap()
+        return d.get("set_by") == "air_watch" and d.get("cause") == "autonomy"
+
+    def cap_level(self) -> int | None:
+        try:
+            return max(0, min(MAX_LEVEL, int(self._cap()["max_level"])))
+        except (KeyError, ValueError, TypeError):
+            return None
 
     def observe_turn(self, idle_wait_ms: int, queue_depth: int, ahead: int = 2, backlog: bool = False) -> dict:
         """1ターン終了時の実測待ち時間と未放送キュー数から、次ターンの火加減レベルを更新する。

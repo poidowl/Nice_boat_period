@@ -14,12 +14,12 @@ launchd jp.nukumi.deploy_verify が 60 秒おきに呼ぶ（~/nukumi_autofix/ぬ
      Rust のコミットは記録だけ。revert は別の worktree（/tmp）で作るので作業ツリーには触らない。
 
 「明らかに悪化」（保守的。10分あたりに直して比べる）:
-  sil   : 8秒以上の無音が 前+2 回以上ふえ、かつ 後の最長無音 >= 15 秒
+  sil   : 8秒以上の名目間隔が 前+2 回以上ふえ、かつ 後の最長間隔 >= 15 秒
   lost  : air_lost + restart_lost が 前+3 件以上
   starve: 流れた行数が 前の 60% 未満（前が 1分あたり5行以上のとき）
-  lat   : 生成→放送 p90 が max(前×2, 前+15秒) を超える
+  lat   : 公開→pop p90 が max(前×2, 前+15秒) を超える
   drops : 落ちた行 + reject が 前の3倍超 かつ 15件以上
-  worse = 2つ以上 / または sil で最長30秒以上かつ8秒以上の無音3回以上 / または starve で 前の30%未満
+  worse = lost または drops が悪化し、かつ2つ以上。名目上の間のみで revert しない
 
 止め方: ~/nukumi_autofix/deploy_verify.off（全部止める） / ~/nukumi_autofix/autorevert.off（判定は続け、revert だけ止める）
 使い方: deploy_verify.py               … 1回（launchd）
@@ -91,14 +91,13 @@ def judge(b, a):
     db, da = per10(b, "drops_n") + per10(b, "rejects_n"), per10(a, "drops_n") + per10(a, "rejects_n")
     if da > 3 * db and (a["drops_n"] + a["rejects_n"]) >= 15:
         sig.append("drops")
-    worse = len(sig) >= 2 \
-        or ("sil" in sig and a["max_sil_s"] >= 30 and a["sil_ge8"] >= 3) \
-        or ("starve" in sig and la < 0.3 * lb)
+    # A programme transition or a bridge can produce both sil and starve.
+    worse = len(sig) >= 2 and ("lost" in sig or "drops" in sig)
     return worse, sig
 
 
 def slim(w):
-    return {k: w[k] for k in ("min", "lines", "sil_ge5", "sil_ge8", "max_sil_s", "air_lost", "restart_lost",
+    return {k: w[k] for k in ("min", "lines", "evidence", "lat_n", "sil_ge5", "sil_ge8", "max_sil_s", "air_lost", "restart_lost",
                               "gen_air_p50", "gen_air_p90", "drops_n", "rejects_n", "drops", "rejects", "fact")}
 
 
@@ -114,6 +113,8 @@ def evaluate(t, data=None, cov=None, others=()):
         return "inconclusive", [], bw, aw, "after window only %.0fs" % (a1 - t)
     if cov.get("ack") is None or cov["ack"] > b0:
         return "inconclusive", [], bw, aw, "ack log does not cover the before window"
+    if bw["evidence"] != "observed" or aw["evidence"] != "observed":
+        return "inconclusive", [], bw, aw, "incomplete playout evidence"
     worse, sig = judge(bw, aw)
     return ("worse" if worse else "not_worse"), sig, bw, aw, note
 
