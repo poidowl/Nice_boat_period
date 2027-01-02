@@ -824,6 +824,7 @@ class Spool:
         self.dir.mkdir(parents=True, exist_ok=True)
         self._ack_pos = self.ack_path.stat().st_size if self.ack_path.exists() else 0
         self._last_seq = 0
+        self.published = None
         self.acks: dict[int, dict] = {}
 
     def next_seq(self) -> int:
@@ -886,6 +887,7 @@ class Spool:
         tmp = self.dir / f"{seq:016d}.tmp"
         tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.dir / f"{seq:016d}.json")
+        self.published = (seq, now_ms())
         return seq
 
     def pending(self) -> int:
@@ -1492,6 +1494,10 @@ class Show:
 
     # -- logging
     def log(self, ev: str, **kw) -> None:
+        if ev in ("line", "mc", "house_band"):
+            pub = getattr(self.spool, "published", None)
+            if isinstance(pub, tuple) and pub[0] == kw.get("seq"):
+                kw["published_ms"] = pub[1]
         kw.update(ev=ev, ts_ms=now_ms(), round=self.round)
         # Keep diagnostics writable even for a rejected lone surrogate.
         line = json.dumps(kw, ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
@@ -1599,9 +1605,9 @@ class Show:
         for pth in files:
             try:
                 seq = int(pth.stem)
-            except ValueError:
+                age = noww / 1000 - pth.stat().st_mtime
+            except (OSError, ValueError):
                 continue
-            age = (noww - seq // 10) / 1000.0
             if age < self.STALE_SPOOL_S:
                 continue
             try:
@@ -1614,12 +1620,23 @@ class Show:
             self.log("stale_drop", seq=seq, age_s=round(age, 1))
 
     # -- pacing: keep at most `ahead` lines un-aired in front of the air loop
-    def _pace(self) -> None:
+    def _pace(self, *, supply=False) -> bool:
         self.beat()
         self.expire_stale_seqs()
         self.drop_stale_spool()
+        # One extra scripted line only during measured supply starvation. No
+        # crossing rounds, host/band cues, visual sync or an existing backlog.
+        if (supply and self.a.ahead == 2 and len(self.last_seq) == self.a.ahead + 1
+                and not (self._active_pulse_sync and self._active_pulse_sync.active) and not self._air_backlog()
+                and self.spool.status(self.last_seq[0]) == "queued"
+                and all(q in self.inflight and self.seq_meta.get(q, (0, None))[1] == self.round
+                        for q in self.last_seq)):
+            secs = sum(mm.estimate_utterance_air_ms(self.inflight[q][2]) for q in self.last_seq) / 1000
+            if self._oldest_unaired_age_s() + secs < self.BACKLOG_AGE_S:
+                return True
         while len(self.last_seq) > self.a.ahead and not self.stop.stopped():
             self._wait_one(self.last_seq[0])
+        return False
 
     def _translate_mc_en(self, text: str) -> str:
         """司会の日本語セリフを短い ASCII 英語1行へ訳す（キャッシュ・相方フォールバック・失敗ログ付き）。"""
@@ -2857,6 +2874,7 @@ class Show:
             if note_ja:
                 auto_input = f"{prev_txt}\n{note_ja}" if prev_txt else note_ja
             auto_topic += hook_ja
+            request_ms = now_ms()
             ares = self.autonomy.turn(
                 input_text=auto_input,
                 speaker=prev_sp,
@@ -2865,6 +2883,7 @@ class Show:
                 image_b64=img_b64,
             )
             if ares is not None:
+                reply_ms = now_ms()
                 autonomy_toks = int(ares.get("tokens") or 0)
                 if autonomy_toks > 0:
                     mt.record_tokens(self.work, "robo", autonomy_toks)
@@ -2897,6 +2916,7 @@ class Show:
                 return {
                     "text": ares["line"],
                     "direct_ja": ares["line"],
+                    "request_ms": request_ms, "reply_ms": reply_ms,
                     "en": "",
                     "thought": "",
                     "ttft_ms": ares["ttft_ms"],
@@ -2982,6 +3002,7 @@ class Show:
                 call_pp = max(call_pp, 0.6)
 
             # PC 中火・強火: slot 0 と slot 3 だけを使って複数ボケ候補を出し、slot 1 (256K全記憶) と slot 2 (コード全文) の KV キャッシュを守る
+            request_ms = now_ms()
             n_cands = plan["candidates"] if is_quark else 1
             quark_slots = (0, 3)
             valid_cands: list[tuple[dict, str]] = []
@@ -3062,7 +3083,7 @@ class Show:
                 chosen_r, chosen_en = self._pick_best_quark_candidate(valid_cands, user, plan["mac_judge"])
                 return {**chosen_r, "en": chosen_en, "brain": brain, "standin": standin,
                         "regen": regen, "beep": beep, "simmer_level": plan["level"],
-                        "simmer_cands": len(valid_cands)}
+                        "request_ms": request_ms, "reply_ms": now_ms(), "simmer_cands": len(valid_cands)}
             if had_think_empty and last_raw_r is None:
                 self.log("reject", who=k, why="think_budget_exhausted", text="", attempt=attempt)
                 regen = True
@@ -3240,7 +3261,9 @@ class Show:
         t_pace_start = time.monotonic()
         ja_th = threading.Thread(target=_pack, daemon=True)
         ja_th.start()
-        self._pace()
+        day = (not self.stop.paused() and not self.stop.stopped() and self.lag_fix_on()
+               and not self.night_sleep_on() and not r["standin"])
+        lead = self._pace(supply=day and q_before_pace > self.a.ahead and self.simmer.supply_relief())
         ja_th.join(self.a.en_timeout + 1.0)
         t_ready = max(t_pace_start, float(ja_box.get("done_at") or t_pace_start))
         idle_wait_ms = max(0, int((time.monotonic() - t_ready) * 1000))
@@ -3283,8 +3306,22 @@ class Show:
                     self.log("reject", who=k, why=why or "ja_empty", text=again, attempt=1, stage="ja")
                     return False
         pause_ms = int(r.get("pause_ms") or 0)
+        overlap_ms = 0
         if pause_ms > 0 and not self.stop.stopped():
-            time.sleep(min(2.0, pause_ms / 1000.0))
+            # Count time already spent awaiting translation against the requested
+            # pause only if the previous line is known to have run out. No change
+            # to the mixer's gap, queue order, translation, or the generated text.
+            if (day and not backlog and r.get("tok_s_src") == "autonomy" and self.simmer.supply_relief()
+                    and not (self._active_pulse_sync and self._active_pulse_sync.active)
+                    and all(self._terminal(q) == "aired" for q in self.last_seq)):
+                self.spool.poll_acks()
+                ack = self.spool.acks.get(self.spool._last_seq, {})
+                if ack.get("status") == "aired" and ack.get("aired_ts_ms") and ack.get("dur_ms"):
+                    over = now_ms() - ack["aired_ts_ms"] - ack["dur_ms"]
+                    spent = int(1000 * (t_ready - t_pace_start))
+                    overlap_ms = max(0, min(pause_ms, spent, over))
+            if pause_ms > overlap_ms:
+                time.sleep(min(2.0, (pause_ms - overlap_ms) / 1000.0))
         en_final = r.get("en") or ja_box.get("en_direct") or ""
         r = {**r, "text": text, "en": en_final, "en_beep": en_beep}
         rec = self.recent[k]
@@ -3439,7 +3476,8 @@ class Show:
         self.log("line", seq=seq, who=k, machine=brain.label, standin=r["standin"], text=r["text"],
                  en=r.get("en", ""), en_beep=r.get("en_beep", ""), ttft_ms=r["ttft_ms"], gen_ms=r["gen_ms"], tok_s=r["tok_s"],
                  tok_s_src=r.get("tok_s_src", ""), surprise=r.get("surprise"), regen=r.get("regen", False),
-                 simmer=r.get("simmer_level", 0), **vo)
+                 request_ms=r.get("request_ms"), reply_ms=r.get("reply_ms"), day=day,
+                 simmer=r.get("simmer_level", 0), overlap_ms=overlap_ms, lead_used=lead, **vo)
         if getattr(self, "drama", None):
             self.drama.queue(seq, k, r["text"])
         self.lines.append((k, r["text"]))
