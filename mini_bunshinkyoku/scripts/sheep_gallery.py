@@ -1,4 +1,4 @@
-"""One local visual reaction, then a quiet viewing interval before the next build."""
+"""Sheep gallery reactions and optional, pre-rendered news during a stalled turn."""
 
 import http.client
 import ipaddress
@@ -8,7 +8,10 @@ import re
 import subprocess
 import threading
 import time
-from urllib.parse import urlsplit
+import wave
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote_plus, urlsplit
+from xml.etree import ElementTree
 
 import manzai_comments as comments
 import manzai_guard as guard
@@ -71,7 +74,7 @@ def checked(raw):
     return comments.screen(text)[0]
 
 
-def react(url, model, content):
+def react(url, model, content, *, prompt=PROMPT):
     u = urlsplit(url)
     ip = ipaddress.ip_address(u.hostname)
     if u.scheme != "http" or not ip.is_private or ip.is_unspecified or ip.is_link_local:
@@ -83,7 +86,7 @@ def react(url, model, content):
         "max_tokens": 80,
         "stream": False,
         "chat_template_kwargs": {"enable_thinking": False},
-        "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": content}],
+        "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": content}],
     }
     try:
         conn.request(
@@ -313,3 +316,318 @@ def present(loop, t, topic, canvas):
     finally:
         t.done.set()
         loop.log("gallery_end", piece=t.number)
+
+
+# Only closed event patterns are translatable. Neither RSS text nor free-form
+# model output can become a subtitle, a spoken name, a URL request or a command.
+WEEK = 7 * 86400
+NEWS_QUERIES = (
+    "Iran futsal nominated",
+    "Iranian art competition wins",
+    "Iranian athletes named best",
+    "Iranian wins medal",
+    "Iran volleyball wins",
+    "Iranian table tennis wins",
+    "Iran basketball volleyball champions",
+    "Iranian children win drawing contest",
+)
+NEWS_SOURCES = {
+    "www.presstv.co.uk",
+    "www.tehrantimes.com",
+    "en.mehrnews.com",
+    "nournews.ir",
+    "www.futsalplanet.com",
+    "www.fivb.com",
+    "www.ittf.com",
+    "www.worldaquatics.com",
+}
+SPORTS = {
+    "volleyball": "バレー",
+    "futsal": "フットサル",
+    "basketball": "バスケ",
+    "table tennis": "卓球",
+    "swimming": "水泳",
+    "badminton": "バドミントン",
+    "chess": "チェス",
+    "gymnastics": "体操",
+    "tennis": "テニス",
+    "freestyle wrestling": "レスリングの自由形",
+    "greco-roman wrestling": "グレコローマン",
+}
+EVENTS = {
+    "candidate": "イランの{sport}、男女そろって世界の賞の候補やて。",
+    "gold": "イランの選手、{sport}の{meet}で金メダルやて。",
+    "champion": "イランが{sport}の{meet}で優勝やて。",
+    "drawing": "イランの子ら、{meet}の絵画コンクールで入賞やて。",
+    "greco": "イランのエスマイリ、グレコローマンの年間表彰やて。",
+    "free": "イランのザレ、レスリングの自由形で年間表彰やて。",
+}
+MEETS = {
+    "asian championships": "アジア選手権",
+    "world championships": "世界選手権",
+    "world cup": "ワールドカップ",
+    "asian games": "アジア大会",
+}
+ASIDES = {
+    "candidate": ("両方見たい", "どっちも応援したい", "結果が気になる"),
+    "drawing": ("原画見たい", "何色使うたんやろ", "うちも描きたい"),
+    "sport": ("拍手したい", "映像探したい", "うちも見たい"),
+}
+
+
+def event_fact(title):
+    line = title.lower().replace("’", "'")
+    match = re.fullmatch(
+        r"iran's men's and women's ([a-z ]+) teams(?:, (?:two|three|four|five|six|seven|eight|nine|ten) individuals)? nominated for world awards",
+        line,
+    )
+    if match and match[1] in SPORTS:
+        return "candidate", SPORTS[match[1]], ""
+    for country, place in (
+        ("japan", "日本"),
+        ("china", "中国"),
+        ("india", "インド"),
+        ("italy", "イタリア"),
+    ):
+        if re.fullmatch(
+            rf"iranian children win (?:awards|prizes) at {country}'s (?:international )?(?:environmental )?(?:drawing|painting) (?:contest|competition)",
+            line,
+        ):
+            return "drawing", "", place
+    match = re.fullmatch(
+        r"iran's (esmaeili|zare) named (?:world's )?best (greco-roman|freestyle) wrestler of (20[0-9]{2})",
+        line,
+    )
+    if match and int(match[3]) in (time.gmtime().tm_year, time.gmtime().tm_year - 1):
+        if match.groups()[:2] == ("esmaeili", "greco-roman"):
+            return "greco", "", ""
+        if match.groups()[:2] == ("zare", "freestyle"):
+            return "free", "", ""
+    for sport, ja in SPORTS.items():
+        for meet, place in MEETS.items():
+            if line in (
+                f"iran wins {sport} {meet}",
+                f"iran crowned {sport} {meet} champion",
+                f"iran wins {meet} in {sport}",
+            ):
+                return "champion", ja, place
+            if line in (
+                f"iranian wins gold at {sport} {meet}",
+                f"iran wins gold in {sport} at {meet}",
+                f"iran wins gold at {sport} {meet}",
+            ):
+                return "gold", ja, place
+    return None
+
+
+def news_items(raw, now):
+    if len(raw) > 524288 or b"<!" in raw.upper() or b"\x00" in raw:
+        return
+    for item in ElementTree.fromstring(raw).findall("channel/item")[:100]:
+        source = item.find("source")
+        if source is None or not source.text:
+            continue
+        origin = source.get("url", "")
+        if origin not in {"https://" + host for host in NEWS_SOURCES}:
+            continue
+        headline = item.findtext("title", "").removesuffix(" - " + source.text)
+        fact = event_fact(headline)
+        if not fact:
+            continue
+        try:
+            published = parsedate_to_datetime(item.findtext("pubDate", ""))
+            if not published.tzinfo or not 0 <= now - published.timestamp() < WEEK:
+                continue
+        except (ValueError, OverflowError, TypeError):
+            continue
+        link = item.findtext("link", "")
+        if not re.fullmatch(
+            r"https://news\.google\.com/rss/articles/[a-zA-Z0-9_-]+(?:\?oc=5)?", link
+        ):
+            continue
+        yield fact, published.timestamp(), origin, link
+
+
+def search_news(query):
+    conn = http.client.HTTPSConnection("news.google.com", timeout=7)
+    try:
+        conn.request(
+            "GET",
+            "/rss/search?q="
+            + quote_plus(query + " when:7d")
+            + "&hl=en-US&gl=US&ceid=US:en",
+        )
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise ValueError("news feed unavailable")
+        return list(news_items(resp.read(524289), time.time()))
+    finally:
+        conn.close()
+
+
+def news_line(loop, fact):
+    kind, sport, meet = fact
+    lead = EVENTS[kind].format(sport=sport, meet=meet)
+    endings = ASIDES.get(kind, ASIDES["sport"])
+    choices = [
+        stem + suffix
+        for stem in endings
+        for suffix in (
+            ("。", "なあ。") if stem.endswith("やろ") else ("わ。", "なあ。", "ねん。")
+        )
+    ]
+    choices = [x for x in choices if checked(x) == x]
+    prompt = "大阪弁の黒羊。ニュースのあと、視聴者として思わず出る一言を候補から選び、候補の文だけそのまま返す。"
+    aside = react(
+        loop.a.mc_url,
+        loop.a.mc_model,
+        lead + "\n候補\n" + "\n".join(choices),
+        prompt=prompt,
+    )
+    return lead + aside if aside in choices else None
+
+
+class News:
+    """Single producer prepares one clip. Only the show thread may enqueue it."""
+
+    def __init__(self, loop):
+        self.loop = loop
+        self.history = loop.work / "sheep_gallery/news.json"
+        self.ready = None
+
+    def active(self):
+        w = self.loop.work
+        return enabled(self.loop) and not any(
+            (w / name).exists()
+            for name in (
+                "sheep_news.off",
+                "black_sheep_cover.off",
+                "manzai.off",
+                "browser_src/showcase_hold.json",
+            )
+        )
+
+    def seen(self):
+        if not self.history.exists():
+            return {}
+        data = json.loads(self.history.read_text())
+        return {
+            k: float(t) for k, t in data.items() if time.time() - float(t) < WEEK * 4
+        }
+
+    def prepare(self):
+        if not self.active():
+            return
+        if self.ready:
+            if time.time() < self.ready[1] + WEEK and self.ready[-1].is_file():
+                return
+            self.ready = None
+        seen = self.seen()
+        if seen and time.time() - max(seen.values()) < 1800:
+            return
+        loop = self.loop
+        for query in NEWS_QUERIES:
+            if not self.active() or loop._beat_quit.is_set():
+                return
+            try:
+                items = search_news(query)
+            except GALLERY_ERRORS + (ElementTree.ParseError,) as exc:
+                loop.log("news_search_skip", reason=type(exc).__name__)
+                continue
+            for fact, stamp, source, link in sorted(items, key=lambda row: -row[1]):
+                key = "|".join(fact)
+                if key in seen or not self.active():
+                    continue
+                text = news_line(loop, fact)
+                if not text or not self.active():
+                    continue
+                folder = loop.work / "live_onair/sheep_gallery"
+                folder.mkdir(parents=True, exist_ok=True)
+                wav = folder / f"gallery-0-{time.time_ns()}.wav"
+                subprocess.run(
+                    [
+                        "/usr/local/bin/node",
+                        str(loop.work / "sheep_gallery/gallery.mjs"),
+                        str(wav),
+                        text,
+                    ],
+                    timeout=7,
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                with wave.open(str(wav), "rb") as clip:
+                    if (
+                        clip.getframerate(),
+                        clip.getsampwidth(),
+                        clip.getnchannels(),
+                    ) != (24000, 2, 1):
+                        return
+                    if not 24000 <= clip.getnframes() <= 240000:
+                        return
+                loop.log(
+                    "news_ready", text=text, published=stamp, source=source, link=link
+                )
+                self.ready = key, stamp, text, wav
+                return
+
+    def run(self):
+        while not self.loop._beat_quit.is_set():
+            try:
+                self.prepare()
+            except GALLERY_ERRORS + (wave.Error, EOFError, ElementTree.ParseError, OverflowError) as exc:
+                # Outside the show thread. Never substitute an unchecked headline on failure.
+                self.loop.log("news_skip", reason=type(exc).__name__)
+            self.loop._beat_quit.wait(600 if self.ready is None else 60)
+
+    def offer(self, waiting):
+        if self.ready is None or not waiting():
+            return False
+        loop = self.loop
+        try:
+            if not self.active() or loop.spool.pending():
+                return False
+            loop.spool.poll_acks()
+            for seq in loop.last_seq:
+                if loop.spool.status(seq) not in ("aired", "skipped", "dropped"):
+                    return False
+            # The last aired line can already have left last_seq.
+            for ack in reversed(loop.spool.acks.values()):
+                if ack.get("status") == "aired":
+                    if (ack["aired_ts_ms"] + ack["dur_ms"]) / 1000 > time.time():
+                        return False
+                    break
+            key, stamp, text, wav = self.ready
+            seen = self.seen()
+            now = time.time()
+            if key in seen or not 0 <= now - stamp < WEEK or not wav.is_file():
+                self.ready = None
+                return False
+            if seen and now - max(seen.values()) < 1800:
+                return False
+            if not waiting() or not self.active() or loop.spool.pending():
+                return False
+            # Reserve before publishing. Never replay after an ambiguous ACK or restart.
+            seen[key] = now
+            tmp = self.history.with_suffix(".tmp")
+            tmp.write_text(json.dumps(seen))
+            os.replace(tmp, self.history)
+            self.ready = None
+            seq = loop.spool.write(
+                loop.round,
+                "黒羊",
+                text,
+                "llm",
+                "黒羊",
+                "イランのニュース",
+                "guest",
+                {"wav": str(wav.relative_to(loop.work)), "gap_ms": 250},
+            )
+            if seq:
+                loop.seq_meta[seq] = (time.monotonic(), loop.round)
+                loop.last_seq.append(seq)
+                loop.log("news_line", seq=seq, text=text)
+                return True
+        except GALLERY_ERRORS as exc:
+            loop.log("news_skip", reason=type(exc).__name__)
+        return False

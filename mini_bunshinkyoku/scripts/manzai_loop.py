@@ -3110,8 +3110,10 @@ class Show:
         t0 = time.monotonic()
         th.start()
         th.join(self.a.filler_after)
+        news = getattr(self, "_sheep_news", None)
+        covered = news is not None and news.offer(th.is_alive)
         # ライブコンビ漫才コーディング中は「考え中・N秒」も言わない（P 12/5 20:09 / 20:19）
-        if th.is_alive() and not self.a.no_mc and not cp.coop_on(self.work):
+        if not covered and th.is_alive() and not self.a.no_mc and not cp.coop_on(self.work):
             self.say_mc(mc.thinking_filler(k, int((time.monotonic() - t0) * 1000)), topic)
         th.join()
         return box.get("r")
@@ -4382,6 +4384,9 @@ class Show:
         if self.inject is not None:
             threading.Thread(target=self._beater, daemon=True).start()
         try:
+            if self.inject is not None and rounds is None and self.a.mc_url:
+                self._sheep_news = gallery.News(self)
+                threading.Thread(target=self._sheep_news.run, name="sheep-news", daemon=True).start()
             self._run(rounds)
         finally:
             self._beat_quit.set()
