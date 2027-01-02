@@ -236,6 +236,8 @@ class PersianSpoolTest(unittest.TestCase):
         self.assertEqual(row["gap_ms"], 880)
         body = json.loads(request.call_args.args[0].data)
         self.assertEqual(body["messages"][1]["content"], row["text"].split("｜")[0])
+        self.assertEqual(body["grammar"], L._FA_GRAMMAR)
+        self.assertIn(L._FA_ALPHABET, body["grammar"])
         self.assertEqual(request.call_count, 1)
 
     def test_stage_and_installation_are_checked_before_cache_or_inference(self):
