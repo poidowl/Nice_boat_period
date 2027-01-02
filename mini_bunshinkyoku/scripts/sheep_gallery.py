@@ -580,6 +580,14 @@ class News:
                 self.loop.log("news_skip", reason=type(exc).__name__)
             self.loop._beat_quit.wait(600 if self.ready is None else 60)
 
+    def during_wait(self, worker):
+        while self.ready is not None and worker.is_alive() and not self.loop.stop.stopped():
+            if self.offer(worker.is_alive):
+                return True
+            # A timed join wakes immediately if the actor returns.
+            worker.join(0.25)
+        return False
+
     def offer(self, waiting):
         if self.ready is None or not waiting():
             return False
@@ -594,7 +602,9 @@ class News:
             # The last aired line can already have left last_seq.
             for ack in reversed(loop.spool.acks.values()):
                 if ack.get("status") == "aired":
-                    if (ack["aired_ts_ms"] + ack["dur_ms"]) / 1000 > time.time():
+                    # Give the serial playout queue up to one second to open the WAV.
+                    # It still waits for the current voice to finish before playing.
+                    if (ack["aired_ts_ms"] + ack["dur_ms"]) / 1000 > time.time() + 1:
                         return False
                     break
             key, stamp, text, wav = self.ready

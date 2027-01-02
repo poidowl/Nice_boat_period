@@ -234,6 +234,19 @@ class NewsTest(unittest.TestCase):
             self.assertIn("候補", text)
             self.assertNotIn("受賞", text)
 
+    def test_wait_for_late_ack_without_delaying_returning_actor(self):
+        self.news.ready = object()
+        worker = Mock()
+        worker.is_alive.return_value = True
+        with patch.object(self.news, "offer", side_effect=[False, True]) as offer:
+            self.assertTrue(self.news.during_wait(worker))
+            self.assertEqual(offer.call_count, 2)
+            worker.join.assert_called_once_with(0.25)
+        worker.is_alive.side_effect = [True, False]
+        with patch.object(self.news, "offer", return_value=False) as offer:
+            self.assertFalse(self.news.during_wait(worker))
+            offer.assert_called_once()
+
     def test_ready_actor_gallery_pause_and_restart(self):
         wav = self.work / "live_onair/sheep_gallery/gallery-0-1.wav"
         wav.parent.mkdir(parents=True)

@@ -3111,7 +3111,14 @@ class Show:
         th.start()
         th.join(self.a.filler_after)
         news = getattr(self, "_sheep_news", None)
-        covered = news is not None and news.offer(th.is_alive)
+        covered = False
+        if news is not None and news.ready is not None and th.is_alive():
+            # A final ACK may land after the six-second check, while the same
+            # generation is still pending. Never postpone an ordinary MC cue.
+            if self.a.no_mc or cp.coop_on(self.work):
+                covered = news.during_wait(th)
+            else:
+                covered = news.offer(th.is_alive)
         # ライブコンビ漫才コーディング中は「考え中・N秒」も言わない（P 12/5 20:09 / 20:19）
         if not covered and th.is_alive() and not self.a.no_mc and not cp.coop_on(self.work):
             self.say_mc(mc.thinking_filler(k, int((time.monotonic() - t0) * 1000)), topic)
